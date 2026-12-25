@@ -28,7 +28,7 @@ export const RESERVE_RANGE = Object.freeze({ min: 0.1, max: 0.5, step: 0.05 });
 export const CONCURRENCY_RANGE = Object.freeze({ min: 1, max: 32 });
 
 export const DEFAULT_CONFIG: RafConfig = Object.freeze({
-  enabledByDefault: false,
+  enabledByDefault: true,
   depth: 2,
   reserve: 0.3,
   concurrency: 8,
@@ -65,7 +65,7 @@ function toThinking(value: unknown): ThinkingSetting {
 export function sanitizeConfig(value: unknown): RafConfig {
   const src = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
   return Object.freeze({
-    enabledByDefault: src.enabledByDefault === true,
+    enabledByDefault: typeof src.enabledByDefault === 'boolean' ? src.enabledByDefault : DEFAULT_CONFIG.enabledByDefault,
     depth: clampInt(src.depth, DEFAULT_CONFIG.depth, DEPTH_RANGE.min, DEPTH_RANGE.max),
     reserve: toReserve(src.reserve),
     concurrency: clampInt(src.concurrency, DEFAULT_CONFIG.concurrency, CONCURRENCY_RANGE.min, CONCURRENCY_RANGE.max),

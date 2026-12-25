@@ -221,9 +221,11 @@ function createHarness(cwd: string, configPath: string, factory: typeof rafExten
 }
 
 describe('rafExtension integration', () => {
-  it('does not touch the host loadout, UI, prompt, responses or compaction when off', async () => {
+  it('shows only status and leaves the host loadout and requests intact when off', async () => {
     const cwd = createTempDir();
-    const h = createHarness(cwd, join(cwd, 'raf.json'));
+    const path = join(cwd, 'raf.json');
+    writeFileSync(path, JSON.stringify({ enabledByDefault: false }));
+    const h = createHarness(cwd, path);
     const registration = vi.spyOn(h.pi, 'registerTool');
     const loadout = vi.spyOn(h.pi, 'setActiveTools');
     const messages = [{ role: 'user', content: 'Keep me', timestamp: 1 }];
@@ -239,7 +241,9 @@ describe('rafExtension integration', () => {
     expect(registration).not.toHaveBeenCalled();
     expect(loadout).not.toHaveBeenCalled();
     expect(h.ctx.ui.setHeader).not.toHaveBeenCalled();
-    expect(h.ctx.ui.setWidget).not.toHaveBeenCalled();
+    expect(h.getWidgetLines('raf-live')?.[0]).toContain('○ Off · cache hit — · ⑂ branch glm-5.3-flash');
+    await h.emit('session_shutdown', {});
+    expect(h.widgets.size).toBe(0);
     expect(h.entries).toHaveLength(0);
   });
 
@@ -261,7 +265,6 @@ describe('rafExtension integration', () => {
     h.tools.set('search', search);
     h.pi.setActiveTools(['bash', 'search']);
     await h.emit('session_start', {});
-    await h.runCommand('raf', 'on');
     expect(h.tools.get('search')).toBe(search);
     expect(h.getActiveTools()).toContain('raf_search');
     await h.emit('before_agent_start', { messageType: 'user', prompt: 'Look up a word' });
@@ -290,7 +293,6 @@ describe('rafExtension integration', () => {
     writeFileSync(
       configPath,
       JSON.stringify({
-        enabledByDefault: true,
         readerModel: 'zai-coding-cn/glm-5.3',
       }),
       'utf8',
@@ -337,7 +339,7 @@ describe('rafExtension integration', () => {
 
     await harness.runShortcut('ctrl+shift+r');
     expect(harness.getHeaderLines()).toBeUndefined();
-    expect(harness.widgets.has('raf-live')).toBe(false);
+    expect(harness.getWidgetLines('raf-live')?.[0]).toContain('○ Off');
     expect(harness.getActiveTools()).toEqual(['read', 'grep', 'bash']);
     expect(harness.entries.some((e) => e.customType === ENTRY_MODE)).toBe(true);
 
@@ -359,7 +361,6 @@ describe('rafExtension integration', () => {
     const harness = createHarness(cwd, configPath);
 
     await harness.emit('session_start', { type: 'session_start' });
-    await harness.runCommand('raf', 'on');
 
     const userMsg: AgentMessage = {
       role: 'user',
@@ -380,6 +381,8 @@ describe('rafExtension integration', () => {
       messages: [...harness.messages],
     })) as { messages: unknown[] } | undefined;
     expect(step0Ctx?.messages.length).toBeGreaterThanOrEqual(2);
+
+    expect(harness.getWidgetLines('raf-live')?.[0]).toContain('● On  Running');
 
     // Step 0 assistant response -> tool call `grep`
     const rawStep0: AssistantMessage = {
@@ -561,7 +564,6 @@ describe('rafExtension integration', () => {
     const harness = createHarness(cwd, configPath);
 
     await harness.emit('session_start', { type: 'session_start' });
-    await harness.runCommand('raf', 'on');
 
     const userMsg: AgentMessage = {
       role: 'user',
@@ -613,7 +615,6 @@ describe('rafExtension integration', () => {
     const harness = createHarness(cwd, configPath);
 
     await harness.emit('session_start', { type: 'session_start' });
-    await harness.runCommand('raf', 'on');
 
     // Switch ctx model to Anthropic-messages with image support to test CacheWarmer + image blocks
     const anthropicModel = {

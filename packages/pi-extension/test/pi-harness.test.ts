@@ -76,7 +76,7 @@ it('keeps native requests intact when off and runs the real pi tool loop when on
     mkdirSync(cwd);
     writeFileSync(join(cwd, 'note.txt'), 'file-content-marker');
     writeFileSync(join(dir, 'models.json'), JSON.stringify({ providers: { local } }));
-    writeFileSync(join(dir, 'raf.json'), JSON.stringify({ branchModel: 'local/specialist', readerModel: 'local/reader' }));
+    writeFileSync(join(dir, 'raf.json'), JSON.stringify({ enabledByDefault: false, branchModel: 'local/specialist', readerModel: 'local/reader' }));
     await baseline.start();
     await baseline.promptAndWait('Hello', undefined, 10000);
     await baseline.stop();

@@ -2,7 +2,7 @@
 
 Recursive AgentFold (RAF) as a [pi](https://github.com/earendil-works/pi) extension. When enabled, every root agent step is one native pi request: the AgentFold context replaces the transcript, the model answers it, and the engine folds the answer into a native tool call or the final answer. Branch specialists and the `llm_query` reader run inside the RAF tool call.
 
-**RAF starts off.** In this mode, RAF does not change the prompt, tools, model response, or compaction. It does not index the workspace or show a widget. Pi still keeps the existing conversation. The last `/raf on` or `/raf off` on the current session branch takes precedence over the default for new sessions.
+**RAF starts on after installation.** Use `/raf off` for native pi requests. When off, RAF shows only a status line. It does not index the workspace or change the prompt, tools, model response, or compaction. Pi still keeps the existing conversation. The last `/raf on` or `/raf off` on the current session branch takes precedence over the default for new sessions.
 
 ## Install
 
@@ -26,7 +26,7 @@ The package loads `@raf/engine/source` directly from this workspace via pi's `ji
 - `ctrl+shift+r` — toggle RAF for this session. Turning RAF off stops an active RAF run.
 - `ctrl+shift+a` or `/raf` — settings
 - `/raf on`, `/raf off`, `/raf status`
-- `enabledByDefault: true` in `~/.pi/agent/raf.json` starts new sessions on RAF
+- `"enabledByDefault": false` in `~/.pi/agent/raf.json` starts new sessions with RAF off
 
 The root model is the native pi selection (`/model`, `ctrl+p`). RAF never changes it. Only the subagent and reader tiers are configured here.
 
@@ -55,14 +55,14 @@ An empty subagent or reader setting inherits the root model. Reader and branch c
 
 ## Terminal UI
 
-The dashboard sits above the editor. At rest it shows the model routes. During a run it shows the current action, active specialists, and reader activity. It switches to a stacked layout in narrow terminals.
+The dashboard above the editor shows the mode, branch model, and cache hit rate. The rate counts cached input tokens across root, branch, and reader requests since the session branch loaded. A dash means no input tokens have been reported. During a run it shows the current action, active specialists, and reader activity. It switches to a stacked layout in narrow terminals.
 
 ```text
-◢◤ RAF  Running                                     12.0s  ·  Esc stop
+◢◤ RAF  ● On  Running · cache hit 72% · ⑂ branch sample       12.0s  ·  Esc stop
 ◉ branch 2 tasks · 2 active · 1 reader scanning
 ├─ engine  read src/index.ts
 ╰─ docs    llm_query Find the configuration keys
-3 steps · 2 folds · 25K context · cache 72%
+3 steps · 2 folds · 25K context
 ```
 
 - Open `/raf` to change models, limits, or the **this session** switch. Settings save automatically. **On by default** applies to new sessions.
@@ -75,7 +75,7 @@ The dashboard sits above the editor. At rest it shows the model routes. During a
 
 ```json
 {
-  "enabledByDefault": false,
+  "enabledByDefault": true,
   "depth": 2,
   "reserve": 0.3,
   "concurrency": 4,

@@ -27,13 +27,15 @@ function withHint(left: string, width: number, ...hints: string[]): string {
   return left;
 }
 
+function routeLabel(theme: Theme, role: keyof Routes, route: Route | undefined): string {
+  const glyph = roleGlyph(role === 'reader' ? 'llm_query' : role);
+  const label = theme.fg('toolTitle', `${glyph} ${role}`);
+  return `${label} ${route ? modelLabel(route) : '—'}`;
+}
+
 /** Use one row for the routes if all three labels fit. */
 function routeLines(theme: Theme, routes: Routes, width: number): string[] {
-  const rows = ROLES.map((role) => {
-    const glyph = roleGlyph(role === 'reader' ? 'llm_query' : role);
-    const label = theme.fg('toolTitle', `${glyph} ${role}`);
-    return `${label} ${modelLabel(routes[role])}`;
-  });
+  const rows = ROLES.map((role) => routeLabel(theme, role, routes[role]));
   const inline = rows.join(theme.fg('dim', '  ·  '));
   const lines = visibleWidth(inline) <= width ? [inline] : rows;
   for (const role of ROLES) {
@@ -72,13 +74,14 @@ export class RafWidget {
     private readonly getRoutes: () => Routes | undefined,
     private readonly tui: TUI,
     private readonly theme: Theme,
+    private readonly enabled = true,
   ) {
     this.unsubscribe = tracker.subscribe(() => this.update());
     this.syncTimer();
   }
 
   private syncTimer(): void {
-    if (this.tracker.active || this.tracker.rateLimitRemaining(Date.now()) > 0) {
+    if (this.enabled && (this.tracker.active || this.tracker.rateLimitRemaining(Date.now()) > 0)) {
       if (this.timer !== undefined) return;
       this.timer = setInterval(() => this.update(), 1000);
       this.timer.unref?.();
@@ -103,34 +106,45 @@ export class RafWidget {
 
   render(width: number): string[] {
     const routes = this.getRoutes();
-    if (!routes || width < 1) return [];
+    if (width < 1) return [];
     const { tracker, theme } = this;
     const now = Date.now();
     const waiting = tracker.rateLimitRemaining(now);
     const run = tracker.runTotals();
     const title = theme.fg('accent', theme.bold('◢◤ RAF'));
-    const status = waiting > 0 ? theme.fg('warning', `Retry in ${Math.ceil(waiting / 1000)}s`)
+    const mode = this.enabled ? theme.fg('success', '● On') : theme.fg('dim', '○ Off');
+    const status = !this.enabled ? ''
+      : waiting > 0 ? theme.fg('warning', `Retry in ${Math.ceil(waiting / 1000)}s`)
       : tracker.active ? theme.fg('accent', 'Running')
       : tracker.status === 'error' ? theme.fg('error', '✗ Failed')
       : tracker.status === 'aborted' ? theme.fg('warning', 'Stopped')
-      : theme.fg('success', tracker.status === 'done' ? '✓ Done' : '● On');
-    const heading = `${title}  ${status}`;
-    const lines = [tracker.active
-      ? withHint(heading, width, theme.fg('dim', `${duration(now - tracker.runStart)}  ·  Esc stop`))
-      : withHint(heading, width, theme.fg('dim', IDLE_HINT), theme.fg('dim', '/raf  ·  /raf off'))];
-    if (tracker.active) {
+      : tracker.status === 'done' ? theme.fg('success', '✓ Done') : '';
+    const heading = [title, mode, status].filter(Boolean).join('  ');
+    const hit = percent(cacheRate(Object.values(tracker.sessionTotals().roles)));
+    const details = [theme.fg('muted', `cache hit ${hit}`)];
+    const showRoutes = this.enabled && !tracker.active && routes !== undefined;
+    if (!showRoutes) details.push(routeLabel(theme, 'branch', routes?.branch));
+    const lines = [heading];
+    for (const detail of details) {
+      const combined = joinParts([lines.at(-1), detail]);
+      if (visibleWidth(combined) <= width) lines[lines.length - 1] = combined;
+      else lines.push(detail);
+    }
+    const first = lines[0] ?? heading;
+    lines[0] = !this.enabled ? withHint(first, width, theme.fg('dim', '/raf on'))
+      : tracker.active ? withHint(first, width, theme.fg('dim', `${duration(now - tracker.runStart)}  ·  Esc stop`))
+      : withHint(first, width, theme.fg('dim', IDLE_HINT), theme.fg('dim', '/raf  ·  /raf off'));
+    if (this.enabled && tracker.active) {
       const agents = tracker.agentTree();
       lines.push(...activityLines(theme, agents, tracker.activeReaders));
       const context = agents.find((agent) => agent.depth === 0)?.contextTokens ?? 0;
-      const rate = cacheRate([run.roles.root]);
       const metrics = joinParts([
         plural(run.steps, 'step'), plural(run.folds, 'fold'),
         context > 0 && `${tokens(context)} context`,
-        rate !== undefined && `cache ${percent(rate)}`,
         run.queryChunks > 0 && plural(run.queryChunks, 'chunk'),
       ]);
       lines.push(theme.fg('muted', metrics));
-    } else {
+    } else if (showRoutes) {
       lines.push(...routeLines(theme, routes, width));
     }
     return lines.map((line) => truncateToWidth(line, width));

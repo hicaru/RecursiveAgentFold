@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4 — Default activation and persistent pi status
+
+- Enable RAF by default for new sessions. Keep explicit settings and session choices.
+- Show the mode, branch model, and cache hit rate above the editor even when RAF is off.
+
 ## 0.1.3 — RAF settings shortcut
 
 - Move RAF settings to `Ctrl+Shift+A`. This leaves `Ctrl+Shift+S` available for pi-web-access.

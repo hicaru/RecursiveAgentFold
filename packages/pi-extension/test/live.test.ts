@@ -26,9 +26,29 @@ describe('RAF dashboard', () => {
     expect(wide[0]).toContain('Ctrl+Shift+R off');
     expect(wide[1]).toBe('◉ root glm-5.3-flash:max  ·  ⑂ branch glm-5.3-flash:max  ·  ⟂ reader glm-5.3');
     const narrow = widget.render(40);
-    expect(narrow[0]).toContain('/raf off');
+    expect(narrow[0]).toContain('● On · cache hit —');
     expect(narrow.slice(1)).toEqual(['◉ root glm-5.3-flash:max', '⑂ branch glm-5.3-flash:max', '⟂ reader glm-5.3']);
     widget.dispose();
+  });
+
+  it('keeps the branch model and weighted cache hit rate visible across runs and modes', () => {
+    const tracker = new RunTracker();
+    const tui = { requestRender: vi.fn() } as unknown as TUI;
+    const widget = new RafWidget(tracker, () => routes, tui, theme);
+    tracker.startRun();
+    for (const role of ['root', 'branch'] as const) {
+      tracker.apply({ type: 'llm_call', agent: role, step: 0, role, model: 'sample', latencyMs: 1,
+        usage: { promptTokens: role === 'root' ? 300 : 100, cachedTokens: 100, completionTokens: 10 } });
+    }
+    expect(widget.render(120)[0]).toContain('● On  Running · cache hit 50% · ⑂ branch glm-5.3-flash');
+    tracker.endRun();
+    expect(widget.render(80)[0]).toContain('● On  ✓ Done · cache hit 50%');
+    widget.dispose();
+    const off = new RafWidget(tracker, () => routes, tui, theme, false);
+    const compact = off.render(38);
+    expect(compact[0]).toContain('○ Off · cache hit 50%');
+    expect(compact[1]).toContain('⑂ branch glm-5.3-flash');
+    off.dispose();
   });
 
   it('keeps fallback warnings visible and respects terminal column widths', () => {

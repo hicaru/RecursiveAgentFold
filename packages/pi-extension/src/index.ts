@@ -167,11 +167,11 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
 
   function refreshChrome(ctx: ExtensionContext): void {
     routes = resolveRoutes(ctx, config);
-    if (!enabled || routes === undefined || ctx.mode !== 'tui') return detachLiveWidget();
+    if (ctx.mode !== 'tui') return detachLiveWidget();
     lastUi = ctx;
     ctx.ui.setWidget(
       WIDGET_LIVE,
-      (tui, theme) => new RafWidget(tracker, () => routes, tui, theme),
+      (tui, theme) => new RafWidget(tracker, () => routes, tui, theme, enabled),
       { placement: 'aboveEditor' },
     );
   }
@@ -477,7 +477,7 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
         const total = run.roles.root.costUsd + run.roles.branch.costUsd + run.roles.llm_query.costUsd;
         ctx.ui.notify(
           `RAF ${enabled ? 'on' : 'off'} · root ${routes?.root.spec ?? '?'} · branch ${routes?.branch.spec ?? '?'} · reader ${routes?.reader.spec ?? '?'} · ` +
-            `steps ${run.steps} · folds ${run.folds} · cache ${percent(cacheRate([run.roles.root]))} · ${usd(total)}`,
+            `steps ${run.steps} · folds ${run.folds} · cache hit ${percent(cacheRate(Object.values(run.roles)))} · ${usd(total)}`,
           'info',
         );
         return;
