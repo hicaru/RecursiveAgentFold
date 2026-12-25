@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3 — RAF settings shortcut
+
+- Move RAF settings to `Ctrl+Shift+A`. This leaves `Ctrl+Shift+S` available for pi-web-access.
+
 ## 0.1.2 — pi harness integration and terminal dashboard
 
 - Leave pi prompts, native tools, and the header alone when RAF is off. Use aliases for name collisions. Preserve native tool order when switching modes.

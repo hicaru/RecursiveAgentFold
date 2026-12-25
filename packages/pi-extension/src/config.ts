@@ -1,6 +1,9 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+export const HOTKEY_TOGGLE = 'ctrl+shift+r';
+export const HOTKEY_CONFIG = 'ctrl+shift+a';
+
 /** Thinking levels that pi accepts for a request. */
 export const THINKING_LEVELS = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const);
 export type ThinkingSetting = (typeof THINKING_LEVELS)[number] | 'inherit';

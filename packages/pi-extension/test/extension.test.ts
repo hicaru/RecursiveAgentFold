@@ -132,6 +132,7 @@ function createHarness(cwd: string, configPath: string, factory: typeof rafExten
     },
     ui: {
       notify: vi.fn(),
+      custom: vi.fn(),
       setHeader: vi.fn((factory: typeof headerFactory) => {
         headerFactory = factory;
       }),
@@ -240,6 +241,15 @@ describe('rafExtension integration', () => {
     expect(h.ctx.ui.setHeader).not.toHaveBeenCalled();
     expect(h.ctx.ui.setWidget).not.toHaveBeenCalled();
     expect(h.entries).toHaveLength(0);
+  });
+
+  it('opens settings with Ctrl+Shift+A and leaves Ctrl+Shift+S free', async () => {
+    const cwd = createTempDir();
+    const h = createHarness(cwd, join(cwd, 'raf.json'));
+    await h.emit('session_start', {});
+    await expect(h.runShortcut('ctrl+shift+s')).rejects.toThrow('Missing shortcut');
+    await h.runShortcut('ctrl+shift+a');
+    expect(h.ctx.ui.custom).toHaveBeenCalledOnce();
   });
 
   it('preserves other extensions and cancels a turn when toggled off', async () => {

@@ -13,7 +13,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext, type Theme } fro
 import { Text } from '@earendil-works/pi-tui';
 import type { TSchema } from 'typebox';
 import { ContextStore, normalizeBranchArguments, RecursiveAgentFold, type LLMClient, type Tool } from '@raf/engine/source';
-import { loadConfig, saveConfig, type RafConfig } from './config.js';
+import { HOTKEY_CONFIG, HOTKEY_TOGGLE, loadConfig, saveConfig, type RafConfig } from './config.js';
 import { renderProtocolMarkdown } from './protocol-view.js';
 import { resolveRoutes, type Routes } from './routes.js';
 import { geminiSafeSchema } from './schema.js';
@@ -35,8 +35,6 @@ import { RafWidget } from './ui/live.js';
 import { rafRenderCall, rafRenderResult } from './ui/renderers.js';
 import { openRafSettings } from './ui/settings.js';
 
-const HOTKEY_TOGGLE = 'ctrl+shift+r';
-const HOTKEY_CONFIG = 'ctrl+shift+s';
 const CONFIG_FILE = 'raf.json';
 const WIDGET_LIVE = 'raf-live';
 

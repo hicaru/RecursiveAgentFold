@@ -1,9 +1,15 @@
 import type { Theme } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth, visibleWidth, type TUI } from '@earendil-works/pi-tui';
+import { HOTKEY_CONFIG, HOTKEY_TOGGLE } from '../config.js';
 import type { Route, Routes } from '../routes.js';
 import { cacheRate, oneLine, type AgentSnapshot, type RunTracker } from '../tracker.js';
 import { duration, joinParts, percent, plural, roleGlyph, shortModel, tokens } from './format.js';
 
+function keyLabel(key: string): string {
+  return key.replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+}
+
+const IDLE_HINT = `${keyLabel(HOTKEY_CONFIG)} settings  ·  ${keyLabel(HOTKEY_TOGGLE)} off`;
 const MAX_LIVE_ROWS = 3;
 const ROLES = Object.freeze(['root', 'branch', 'reader'] as const);
 
@@ -111,7 +117,7 @@ export class RafWidget {
     const heading = `${title}  ${status}`;
     const lines = [tracker.active
       ? withHint(heading, width, theme.fg('dim', `${duration(now - tracker.runStart)}  ·  Esc stop`))
-      : withHint(heading, width, theme.fg('dim', 'Ctrl+Shift+S settings  ·  Ctrl+Shift+R off'), theme.fg('dim', '/raf  ·  /raf off'))];
+      : withHint(heading, width, theme.fg('dim', IDLE_HINT), theme.fg('dim', '/raf  ·  /raf off'))];
     if (tracker.active) {
       const agents = tracker.agentTree();
       lines.push(...activityLines(theme, agents, tracker.activeReaders));

@@ -24,7 +24,7 @@ The package loads `@raf/engine/source` directly from this workspace via pi's `ji
 ## Enable
 
 - `ctrl+shift+r` — toggle RAF for this session. Turning RAF off stops an active RAF run.
-- `ctrl+shift+s` or `/raf` — settings
+- `ctrl+shift+a` or `/raf` — settings
 - `/raf on`, `/raf off`, `/raf status`
 - `enabledByDefault: true` in `~/.pi/agent/raf.json` starts new sessions on RAF
 

@@ -22,7 +22,7 @@ describe('RAF dashboard', () => {
     const widget = new RafWidget(new RunTracker(), () => routes, { requestRender: vi.fn() } as unknown as TUI, theme);
     const wide = widget.render(140);
     expect(wide).toHaveLength(2);
-    expect(wide[0]).toContain('Ctrl+Shift+S settings');
+    expect(wide[0]).toContain('Ctrl+Shift+A settings');
     expect(wide[0]).toContain('Ctrl+Shift+R off');
     expect(wide[1]).toBe('◉ root glm-5.3-flash:max  ·  ⑂ branch glm-5.3-flash:max  ·  ⟂ reader glm-5.3');
     const narrow = widget.render(40);
