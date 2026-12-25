@@ -557,6 +557,7 @@ export class AgentFoldAgent {
       if (storedReports.length > 50) lines.push(`... and ${storedReports.length - 50} more stored reports`);
       zone3bParts.push(`\n\n### Stored Reports\n${lines.join('\n')}`);
     }
+    const references = zone3bParts.join('');
     if (latest !== undefined) {
       if (zone3bParts.length > 0 || zone3a !== '') {
         zone3bParts.push(`\n\n${renderLatest(latest)}`);
@@ -566,8 +567,9 @@ export class AgentFoldAgent {
         zone3bParts.push(renderLatest(latest));
       }
     }
-    zone3bParts.push(`\n\n${FORMAT_REMINDER(state.currentStep, latest?.step)}`);
-    if (extraUserTail) zone3bParts.push(`\n\n${extraUserTail}`);
+    const reminder = FORMAT_REMINDER(state.currentStep, latest?.step);
+    const instruction = extraUserTail ? `${reminder}\n\n${extraUserTail}` : reminder;
+    zone3bParts.push(`\n\n${instruction}`);
     const zone3b = zone3bParts.join('');
 
     const userSegments: ChatContentSegment[] = [{ text: zone1, cacheBreakpoint: true }];
@@ -587,6 +589,9 @@ export class AgentFoldAgent {
         role: 'user',
         content: userContent,
         segments: userSegments,
+        ...(this.depth === 0 ? { continuation: {
+          step: state.currentStep, references, observation: latest?.observation, instruction,
+        } } : {}),
         ...(this.cfg.initialAttachments !== undefined && this.cfg.initialAttachments.length > 0
           ? { attachments: this.cfg.initialAttachments }
           : {}),

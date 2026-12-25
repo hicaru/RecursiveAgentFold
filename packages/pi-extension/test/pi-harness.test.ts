@@ -47,7 +47,8 @@ it('keeps native requests intact when off and runs the real pi tool loop when on
         const chunk = {
           id: 'test', object: 'chat.completion.chunk', created: 1, model: body.model,
           choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 },
+          usage: { prompt_tokens: 7000, completion_tokens: 200, total_tokens: 7200,
+            prompt_tokens_details: { cached_tokens: 6000 } },
         };
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
@@ -88,6 +89,13 @@ it('keeps native requests intact when off and runs the real pi tool loop when on
     expect(await pi.prompt('/raf on')).toBe('handled');
     const events = await pi.promptAndWait('Check the note.', undefined, 10000);
     expect(requests.slice(2).map((r) => r.model)).toEqual(['root', 'root', 'specialist', 'specialist', 'reader', 'specialist', 'root']);
+    for (const [earlier, later] of [[2, 3], [3, 8]] as const) {
+      const prefix = requests[earlier]?.messages ?? [];
+      expect(requests[later]?.messages.slice(0, prefix.length)).toEqual(prefix);
+      expect(requests[later]?.messages[prefix.length]?.role).toBe('assistant');
+      expect(requests[later]?.messages[prefix.length]?.content).toContain('<tool_call>');
+      expect(requests[later]?.messages.at(-1)?.role).toBe('user');
+    }
     expect(JSON.stringify(requests[3]?.messages)).toContain('file-content-marker');
     expect(JSON.stringify(requests[4]?.messages)).toContain('Keep this instruction.');
     expect(readFileSync(join(cwd, 'check.txt'), 'utf8')).toBe('written by specialist');

@@ -353,6 +353,7 @@ export class RunTracker {
         const node = this.agents.get(event.agent);
         if (node !== undefined) {
           node.calls += 1;
+          if (event.usage.promptTokens > 0) node.contextTokens = event.usage.promptTokens;
           node.promptTokens += event.usage.promptTokens;
           node.cachedTokens += event.usage.cachedTokens;
           node.completionTokens += event.usage.completionTokens;

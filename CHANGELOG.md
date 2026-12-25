@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.7 — Keep the pi prefix across image results
+
+- Keep images in the root window. Refer to identical images already in that window instead of attaching them again.
+- Bound retained images and account for reported prompt growth. Allow more history when cache reads are inexpensive.
+
+## 0.1.6 — Reuse recent pi root requests
+
+- Keep a bounded sequence of root requests and responses for automatic prefix caches. Append only new observations, changed references, and the step instruction.
+- Return to the folded prompt at the budget limit, on weak cache reuse, or after a retry. Keep the saved state compact.
+
 ## 0.1.5 — Lower pi prompt costs after indexing
 
 - Group long lists of new or changed files by directory in pi. Keep small lists and file access unchanged.

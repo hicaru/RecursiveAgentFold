@@ -22,6 +22,13 @@ export interface ChatMessage {
    * always equals the concatenated segment text.
    */
   readonly segments?: readonly ChatContentSegment[];
+  /** Parts a host can append after the previous root reply. Never send as API fields. */
+  readonly continuation?: {
+    readonly step: number;
+    readonly references: string;
+    readonly observation?: string;
+    readonly instruction: string;
+  };
   /**
    * Hint for providers with explicit cache breakpoints (Anthropic-style
    * `cache_control`). Providers with automatic prefix caching ignore it.

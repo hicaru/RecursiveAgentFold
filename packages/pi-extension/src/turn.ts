@@ -40,9 +40,9 @@ import {
   reasoningOf,
   toEngineResponse,
   toEngineUsage,
-  toPiMessages,
 } from './llm.js';
 import type { AgentMessage } from './pi-types.js';
+import { RootWindow, type RootResult } from './root-window.js';
 import type { Routes } from './routes.js';
 import { geminiSafeSchema } from './schema.js';
 import { contentText, extractHostInstructions, renderTranscript, seedPriorTurns, type SessionState, type TurnStatus } from './state.js';
@@ -390,6 +390,7 @@ export class RafTurn {
   private readonly store: ContextStore;
   private readonly engine: RecursiveAgentFold;
   private readonly root: PrefetchedRootClient;
+  private readonly window = new RootWindow();
   private readonly tools = new Map<string, Tool>();
   private readonly toolNames?: ReadonlyMap<string, string>;
   private readonly registeredNames: ReadonlySet<string>;
@@ -855,7 +856,7 @@ export class RafTurn {
 
   /** Replace the native request with the AgentFold context. */
   prepareRequest(messages: readonly AgentMessage[]): Message[] {
-    if (this.pendingCallIds.length > 0) this.submitObservations(messages, this.pendingCallIds);
+    const results = this.pendingCallIds.length > 0 ? this.submitObservations(messages, this.pendingCallIds) : [];
     const prepared = this.engine.prepareRootMessages();
     this.prepared = prepared;
     this.lastPrepared = prepared;
@@ -863,19 +864,13 @@ export class RafTurn {
     this.session.lastRootModel = this.routes.root.model;
     this.awaiting = true;
     this.tracker.rootRequest();
-    const model = this.routes.root.model;
-    const request = toPiMessages(prepared, model);
-    const tail = request.at(-1);
-    if (this.resultImages.length && model.input.includes('image') && tail?.role === 'user') {
-      const content = typeof tail.content === 'string' ? [{ type: 'text' as const, text: tail.content }] : tail.content;
-      tail.content = [...content, ...this.resultImages];
-    }
-    return request;
+    return this.window.prepare(prepared, this.routes.root.model, this.resultImages, results);
   }
 
-  private submitObservations(messages: readonly AgentMessage[], callIds: readonly string[]): void {
+  private submitObservations(messages: readonly AgentMessage[], callIds: readonly string[]): readonly RootResult[] {
     this.resultImages = [];
     const observations: string[] = new Array(callIds.length);
+    const results: RootResult[] = [];
     const errors: string[] = [];
     for (let i = 0; i < callIds.length; i++) {
       const cid = callIds[i];
@@ -884,6 +879,7 @@ export class RafTurn {
         observations[i] = 'Error: tool result missing';
       } else {
         observations[i] = this.indexResult(found.toolName, found.args, found.text, found.isError);
+        results.push({ name: found.toolName, text: observations[i] ?? '', isError: found.isError });
         this.resultImages.push(...found.images);
         if (found.isError) errors.push(found.text);
       }
@@ -891,6 +887,7 @@ export class RafTurn {
     const lastId = callIds[callIds.length - 1];
     const steering = lastId !== undefined ? steeringAfter(messages, lastId) : '';
     if (steering !== '' && observations.length > 0) {
+      this.window.clear();
       const lastIdx = observations.length - 1;
       observations[lastIdx] = `${observations[lastIdx] ?? ''}\n\n[User message during this step]\n${steering}`;
     }
@@ -900,6 +897,7 @@ export class RafTurn {
     );
     this.pendingCallIds = [];
     this.session.pending = undefined;
+    return results;
   }
 
   private nextIndexedId(toolName: string): string {
@@ -984,6 +982,7 @@ export class RafTurn {
 
     if ((message.stopReason === 'error' && !recoverableToolErr) || message.stopReason === 'aborted') {
       this.root.clear();
+      this.window.clear();
       this.lastPrepared = undefined;
       if (message.stopReason === 'error') this.lastError = message.errorMessage;
       return undefined;
@@ -1017,6 +1016,8 @@ export class RafTurn {
       }
       const thinking = thinkingBlocks(message, step.kind === 'done' ? undefined : step.reasoning);
       if (step.kind === 'tool') {
+        if (this.extraRootUsage.length === 0 && !recoverableToolErr) this.window.accept(message, step.step);
+        else this.window.clear();
         this.step = step.step;
         const actions = step.actions.length > 0 ? step.actions : [step.action];
         const callBlocks: ToolCall[] = new Array(actions.length);
@@ -1277,6 +1278,7 @@ export class RafTurn {
     if (status !== 'aborted') this.session.pending = undefined;
     this.captureReports();
     this.root.clear();
+    this.window.clear();
     this.lastPrepared = undefined;
     if (!this.controller.signal.aborted) this.controller.abort(new Error(`RAF turn ${status}`));
     this.tracker.endRun(status);
