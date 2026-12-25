@@ -227,14 +227,14 @@ export function applyCacheBreakpointsToPayload(
   const wireMessages = rec.messages;
   if (!Array.isArray(wireMessages)) return undefined;
 
-  const userSegmentFlags: boolean[] = [];
+  const userSegments: ChatContentSegment[] = [];
   for (const m of messages) {
     if (m.role !== 'user') continue;
     for (const seg of effectiveUserSegments(m)) {
-      userSegmentFlags.push(seg.cacheBreakpoint === true);
+      userSegments.push(seg);
     }
   }
-  if (userSegmentFlags.length === 0) return undefined;
+  if (userSegments.length === 0) return undefined;
 
   const wireUserBlocks: Array<Record<string, unknown>> = [];
   for (const wm of wireMessages) {
@@ -247,14 +247,23 @@ export function applyCacheBreakpointsToPayload(
       }
     }
   }
-  if (wireUserBlocks.length !== userSegmentFlags.length) return undefined;
+  if (wireUserBlocks.length !== userSegments.length) return undefined;
+
+  if (wireUserBlocks.some((block, index) => block.text !== userSegments[index]?.text)) return undefined;
 
   let reserved = countBlockBreakpoints(rec.system) + countBlockBreakpoints(rec.tools);
+  let longTtl = hasLongTtlMarker(rec.system) || hasLongTtlMarker(rec.tools);
   for (const wm of wireMessages) {
     if (wm === null || typeof wm !== 'object') continue;
     const msgRec = wm as Record<string, unknown>;
-    if (msgRec.role === 'user') continue;
-    reserved += countBlockBreakpoints(msgRec.content);
+    if (msgRec.role === 'user' && Array.isArray(msgRec.content)) {
+      longTtl ||= hasLongTtlMarker(msgRec.content);
+      reserved += countBlockBreakpoints(msgRec.content.filter((block: unknown) =>
+        block !== null && typeof block === 'object' && 'type' in block && block.type !== 'text',
+      ));
+    } else {
+      reserved += countBlockBreakpoints(msgRec.content);
+    }
   }
 
   for (const block of wireUserBlocks) {
@@ -265,8 +274,8 @@ export function applyCacheBreakpointsToPayload(
   if (budget === 0) return payload;
 
   const desired: number[] = [];
-  for (let i = 0; i < userSegmentFlags.length; i++) {
-    if (userSegmentFlags[i]) desired.push(i);
+  for (let i = 0; i < userSegments.length; i++) {
+    if (userSegments[i]?.cacheBreakpoint) desired.push(i);
   }
   if (desired.length === 0) return payload;
 
@@ -278,7 +287,7 @@ export function applyCacheBreakpointsToPayload(
         : [desired[0] ?? 0, ...desired.slice(desired.length - (budget - 1))];
 
   const cacheMarker =
-    hasLongTtlMarker(rec.system) || hasLongTtlMarker(rec.tools)
+    longTtl
       ? { type: 'ephemeral', ttl: '1h' }
       : { type: 'ephemeral' };
 
@@ -444,7 +453,7 @@ export class ModelClient implements LLMClient {
         model,
         { messages: toPiMessages(req.messages, model) },
         {
-          maxTokens: req.maxTokens ?? this.profile.maxOutputTokens,
+          maxTokens: Math.min(req.maxTokens ?? this.profile.maxOutputTokens, this.profile.maxOutputTokens),
           ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
           ...(reasoning !== undefined ? { reasoning } : {}),
           ...(req.signal !== undefined ? { signal: req.signal } : {}),

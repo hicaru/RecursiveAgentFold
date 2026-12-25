@@ -15,6 +15,11 @@ import { badge, clip, duration, percent, plural, roleGlyph, SEP, spinnerFrame, t
  * any font. No boxes, no padding art: the data is the decoration.
  */
 
+interface ResultContext {
+  readonly isError: boolean;
+  readonly durationMs?: number;
+}
+
 const MAX_AGENTS = 8;
 const MAX_QUERIES = 3;
 const TAIL = 60;
@@ -64,6 +69,9 @@ function statusIcon(theme: Theme, agent: AgentSnapshot, now: number): string {
 /** `cache 17% · 24K` — compact specialist telemetry. */
 function agentMeta(agent: AgentSnapshot): string {
   const meta: string[] = [];
+  if (agent.action) meta.push(clip(oneLine(agent.action), 40));
+  if (agent.steps > 0) meta.push(plural(agent.steps, 'step'));
+  if (agent.folds > 0) meta.push(plural(agent.folds, 'fold'));
   if (agent.promptTokens > 0) {
     const rate = agent.cachedTokens / agent.promptTokens;
     meta.push(`cache ${percent(rate)}`);
@@ -73,13 +81,20 @@ function agentMeta(agent: AgentSnapshot): string {
   return meta.join(SEP);
 }
 
-function branchRail(depth: number): string {
-  if (depth <= 0) return '';
-  return `└${'─'.repeat(1 + (depth - 1) * 4)}`;
+function branchRail(agents: readonly AgentSnapshot[], index: number): string {
+  const agent = agents[index];
+  if (!agent) return '';
+  const rails = new Array<string>(Math.min(3, agent.depth));
+  for (let level = 1; level <= rails.length; level++) {
+    const next = agents.slice(index + 1).find((node) => node.depth <= level);
+    const more = next?.depth === level;
+    rails[level - 1] = level === rails.length ? (more ? '├─' : '╰─') : (more ? '│  ' : '   ');
+  }
+  return rails.join('');
 }
 
 function agentRow(theme: Theme, agent: AgentSnapshot, prefix: string, now: number): string {
-  const name = agent.depth === 0 ? 'root' : (agent.scope ?? agent.name);
+  const name = agent.depth === 0 ? 'root' : oneLine(agent.scope ?? agent.name, 48);
   const meta = agentMeta(agent);
   const metaPart = meta === '' ? '' : ` ${theme.fg('muted', meta)}`;
   const failPart =
@@ -89,16 +104,16 @@ function agentRow(theme: Theme, agent: AgentSnapshot, prefix: string, now: numbe
   return `${prefix}${statusIcon(theme, agent, now)} ${theme.bold(name)}${metaPart}${failPart}`;
 }
 
-/** Depth-first specialist tree: `└─` at depth 1, `└─────` at depth 2. */
+/** Keep the parent rails visible for nested specialists. */
 function snapshotLines(theme: Theme, call: CallSnapshot, now: number): string[] {
   const lines: string[] = [];
   const agents = call.agents.filter((agent) => agent.depth > 0 || agent.steps > 0).slice(0, MAX_AGENTS);
-  for (const agent of agents) {
+  for (const [index, agent] of agents.entries()) {
     if (agent.depth === 0) {
       lines.push(agentRow(theme, agent, '', now));
       continue;
     }
-    const rail = branchRail(agent.depth);
+    const rail = branchRail(agents, index);
     lines.push(agentRow(theme, agent, `${theme.fg('dim', rail)} `, now));
   }
   const hidden = call.agents.length - agents.length;
@@ -120,8 +135,8 @@ function snapshotLines(theme: Theme, call: CallSnapshot, now: number): string[] 
 
   const chunks = call.readerDone + call.readerActive;
   if (chunks > 0) {
-    const read = call.readerDone / chunks;
-    lines.push(theme.fg('dim', `   reader ${percent(read)} ${call.readerDone}/${chunks}`));
+    const activity = call.readerActive > 0 ? ` · ${call.readerActive} reading` : '';
+    lines.push(theme.fg('dim', `   reader · ${plural(call.readerDone, 'chunk')} read${activity}`));
   }
   return lines;
 }
@@ -134,17 +149,24 @@ function firstText(result: { content: Array<{ type: string; text?: string }> }):
 }
 
 /** `✔ BR · 3 lines · 412 chars · 1.8s` */
-function receipt(theme: Theme, details: RafToolDetails | undefined, options: ToolRenderResultOptions): string {
+function receipt(theme: Theme, details: RafToolDetails | undefined, context?: ResultContext): string {
+  if (context?.isError) return theme.fg('error', '✗ Tool failed');
   if (details === undefined) return '';
   const parts = [plural(details.lines, 'line'), `${details.chars} chars`];
   const call = details.call;
-  if (call?.endedAt !== undefined && call.startedAt !== undefined) parts.push(duration(call.endedAt - call.startedAt));
-  const mark = options.isPartial ? theme.fg('accent', spinnerFrame(Date.now())) : theme.fg('success', '✔');
+  const elapsed = context?.durationMs ?? (call?.endedAt !== undefined ? call.endedAt - call.startedAt : undefined);
+  if (elapsed !== undefined) parts.push(duration(elapsed));
+  const mark = theme.fg('success', '✔');
   return `${mark} ${theme.fg('toolTitle', theme.bold(badge(details.tool)))} ${theme.fg('dim', parts.join(SEP))}`;
 }
 
 /** Result renderer for RAF tools: live tree while running, receipt + body when done. */
-export function rafRenderResult(result: { content: Array<{ type: string; text?: string }>; details: unknown }, options: ToolRenderResultOptions, theme: Theme): Text {
+export function rafRenderResult(
+  result: { content: Array<{ type: string; text?: string }>; details: unknown },
+  options: ToolRenderResultOptions,
+  theme: Theme,
+  context?: ResultContext,
+): Text {
   const details = result.details as RafToolDetails | undefined;
   const text = firstText(result);
   const now = Date.now();
@@ -156,7 +178,11 @@ export function rafRenderResult(result: { content: Array<{ type: string; text?: 
     }
     const running = call.agents.filter((agent) => agent.status === 'running').length;
     const done = call.agents.filter((agent) => agent.status === 'done').length;
-    const parts = [`${running} running`, `${done}/${call.agents.length}`, `${call.readerDone} chunks`];
+    const failed = call.agents.length - running - done;
+    const parts = call.agents.length ? [`${running} running`, `${done}/${call.agents.length} done`] : [];
+    if (failed) parts.push(theme.fg('error', `${failed} failed`));
+    if (call.readerActive) parts.push(`${call.readerActive} reading`);
+    if (!parts.length) parts.push('working…');
     const head = `${theme.fg('accent', spinnerFrame(now))} ${theme.fg('muted', details?.tool ?? 'raf')} ${theme.fg('dim', parts.join(SEP))}`;
     return new Text([head, ...snapshotLines(theme, call, now).slice(0, MAX_AGENTS)].join('\n'), 0, 0);
   }
@@ -168,12 +194,12 @@ export function rafRenderResult(result: { content: Array<{ type: string; text?: 
   if (head !== '') lines.push(`${theme.fg('dim', '│')} ${options.expanded ? theme.fg('muted', head) : head}`);
 
   if (options.expanded) {
-    const body = text.split('\n').slice(1, 41);
-    for (const line of body) lines.push(`${theme.fg('dim', '│')} ${theme.fg('dim', line)}`);
-    if (text.split('\n').length > 41) lines.push(theme.fg('dim', '│ …'));
+    const body = text.split('\n', 42);
+    for (const line of body.slice(1, 41)) lines.push(`${theme.fg('dim', '│')} ${theme.fg('dim', line)}`);
+    if (body.length > 41) lines.push(theme.fg('dim', '│ …'));
   }
 
-  const foot = receipt(theme, details, options);
+  const foot = receipt(theme, details, context);
   if (foot !== '') lines.push(foot);
   return new Text(lines.join('\n'), 0, 0);
 }

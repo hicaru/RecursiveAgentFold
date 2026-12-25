@@ -12,7 +12,7 @@ import { argNumber, argString, argStringList, ToolArgumentError, type Tool, type
 export interface AddDocumentToolOptions {
   readonly cwd?: string;
   readonly fs?: HostFileSystem;
-  readonly onIngest?: (res: IngestResult) => void;
+  readonly onIngest?: (res: IngestResult, idPrefix?: string) => void;
 }
 export interface DocumentToolOptions {
   /** Max lines returned by one read. Default 80. */
@@ -261,7 +261,7 @@ export function createAddDocumentTool(opts: AddDocumentToolOptions = {}): Tool {
       for (let t = 0; t < results.length; t++) {
         const res = results[t];
         if (!res) continue;
-        opts.onIngest?.(res);
+        opts.onIngest?.(res, idPrefix);
         ctx.board?.record({
           agent: ctx.agentName,
           kind: 'tool',

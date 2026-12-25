@@ -120,6 +120,7 @@ function createHarness(cwd: string, configPath: string, factory: typeof rafExten
     cwd,
     hasUI: true,
     mode: 'tui',
+    abort: vi.fn(),
     model: MODEL,
     thinkingLevel: 'max',
     scopedModels: [],
@@ -162,7 +163,7 @@ function createHarness(cwd: string, configPath: string, factory: typeof rafExten
         description: tool.description,
         parameters: tool.parameters,
         exposure: tool.exposure ?? 'direct',
-        sourceInfo: { path: tool.name, source: 'extension', scope: 'user', origin: 'top-level' },
+        sourceInfo: { path: tool.name, source: tool === builtinRead || tool === builtinGrep ? 'builtin' : 'extension', scope: 'user', origin: 'top-level' },
       }));
     },
     appendEntry(customType: string, data?: unknown) {
@@ -219,7 +220,60 @@ function createHarness(cwd: string, configPath: string, factory: typeof rafExten
 }
 
 describe('rafExtension integration', () => {
-  it('renders the clean 4-line header, never mounts RAF ○ idle, and restores native read/grep when toggled off', async () => {
+  it('does not touch the host loadout, UI, prompt, responses or compaction when off', async () => {
+    const cwd = createTempDir();
+    const h = createHarness(cwd, join(cwd, 'raf.json'));
+    const registration = vi.spyOn(h.pi, 'registerTool');
+    const loadout = vi.spyOn(h.pi, 'setActiveTools');
+    const messages = [{ role: 'user', content: 'Keep me', timestamp: 1 }];
+    const assistant = { role: 'assistant', content: [{ type: 'text', text: '<answer>not RAF</answer>' }] };
+    await h.emit('session_start', {});
+    await h.emit('model_select', {});
+    await h.emit('session_tree', {});
+    await h.emit('before_agent_start', { messageType: 'user', prompt: 'Keep me' });
+    expect(await h.emit('context_with_system', { messages })).toBeUndefined();
+    expect(await h.emit('message_end', { message: assistant })).toBeUndefined();
+    expect(await h.emit('before_provider_request', { payload: { messages } })).toBeUndefined();
+    expect(await h.emit('session_before_compact', { preparation: { firstKeptEntryId: 'e' } })).toBeUndefined();
+    expect(registration).not.toHaveBeenCalled();
+    expect(loadout).not.toHaveBeenCalled();
+    expect(h.ctx.ui.setHeader).not.toHaveBeenCalled();
+    expect(h.ctx.ui.setWidget).not.toHaveBeenCalled();
+    expect(h.entries).toHaveLength(0);
+  });
+
+  it('preserves other extensions and cancels a turn when toggled off', async () => {
+    const cwd = createTempDir();
+    const h = createHarness(cwd, join(cwd, 'raf.json'));
+    const other = h.tools.get('bash');
+    if (!other) throw new Error('Missing fixture');
+    const search = { ...other, name: 'search' };
+    h.tools.set('search', search);
+    h.pi.setActiveTools(['bash', 'search']);
+    await h.emit('session_start', {});
+    await h.runCommand('raf', 'on');
+    expect(h.tools.get('search')).toBe(search);
+    expect(h.getActiveTools()).toContain('raf_search');
+    await h.emit('before_agent_start', { messageType: 'user', prompt: 'Look up a word' });
+    const messages = [
+      { role: 'system', content: 'User system prompt', sections: { project_context: 'old rules' }, timestamp: 1 },
+      { role: 'system', content: '', sections: { project_context: 'new rules', extra: 'host addendum' }, timestamp: 2 },
+    ];
+    const request = JSON.stringify(await h.emit('context_with_system', { messages }));
+    expect(request).toContain('User system prompt');
+    expect(request).toContain('new rules');
+    expect(request).toContain('host addendum');
+    expect(request).not.toContain('old rules');
+    expect(await h.emit('session_before_compact', { preparation: { firstKeptEntryId: 'a' } })).toEqual({ cancel: true });
+    await h.runShortcut('ctrl+shift+r');
+    expect(h.ctx.abort).toHaveBeenCalledOnce();
+    expect(h.getActiveTools()).toEqual(['bash', 'search']);
+    expect(await h.emit('context_with_system', { messages })).toBeUndefined();
+    expect(await h.emit('message_end', { message: { role: 'assistant' } })).toBeUndefined();
+    expect(h.entries.filter((entry) => entry.customType === ENTRY_STATE)).toHaveLength(1);
+  });
+
+  it('renders the dashboard and leaves native read and grep intact', async () => {
     const cwd = createTempDir();
     writeFileSync(join(cwd, 'notes.txt'), 'line one\nneedle-token\nline three\n', 'utf8');
     const configPath = join(cwd, 'raf.json');
@@ -238,12 +292,8 @@ describe('rafExtension integration', () => {
     // Top-of-scrollback header is never used; RAF card is mounted aboveEditor!
     expect(harness.getHeaderLines()).toBeUndefined();
     expect(harness.widgets.get('raf-live')?.options?.placement).toBe('aboveEditor');
-    expect(harness.getWidgetLines('raf-live')).toEqual([
-      'RAF ctr+sh+S',
-      '    ◉ glm-5.3-flash:max /model',
-      '    ⑂ glm-5.3-flash:max /raf',
-      '    ⟂ glm-5.3',
-    ]);
+    expect(harness.getWidgetLines('raf-live')?.[0]).toContain('◢◤ RAF  ● On');
+    expect(harness.getWidgetLines('raf-live')?.[1]).toContain('⟂ reader glm-5.3');
 
     // `RAF ○ idle` (`raf-stats`) widget is never registered.
     expect(harness.widgets.has('raf-stats')).toBe(false);
@@ -263,11 +313,11 @@ describe('rafExtension integration', () => {
       ],
     });
 
-    // Outside a turn while RAF is enabled, `read` still works with RAF aliases (`document`, `start_line`, `end_line`).
+    expect(harness.getActiveTools()).toEqual(expect.arrayContaining(['raf_read', 'raf_grep']));
     const toolCtx = { ...harness.ctx, tools: [], executeTool: vi.fn() } as unknown as ExtensionToolContext;
     const fallbackRead = await harness.tools.get('read')?.execute(
       'tc_fallback',
-      { document: 'notes.txt', start_line: 2, end_line: 2 } as never,
+      { path: 'notes.txt', offset: 2, limit: 1 } as never,
       undefined,
       undefined,
       toolCtx,
@@ -275,7 +325,6 @@ describe('rafExtension integration', () => {
     const fallbackText = fallbackRead?.content[0]?.type === 'text' ? fallbackRead.content[0].text : '';
     expect(fallbackText).toContain('needle-token');
 
-    // Toggle RAF off via ctrl+shift+r -> aboveEditor widget clears, RAF-only tools deactivate, native pi `read` & `grep` are restored!
     await harness.runShortcut('ctrl+shift+r');
     expect(harness.getHeaderLines()).toBeUndefined();
     expect(harness.widgets.has('raf-live')).toBe(false);
@@ -401,7 +450,7 @@ describe('rafExtension integration', () => {
 
     // Navigate `/tree` (`session_tree`) and verify state restores cleanly without errors.
     await harness.emit('session_tree', { type: 'session_tree' });
-    expect(harness.getWidgetLines('raf-live')?.[0]).toContain('RAF ctr+sh+S');
+    expect(harness.getWidgetLines('raf-live')?.[0]).toContain('◢◤ RAF');
   });
 
   it('loads raf.ts via pi jiti loader and converts XML branch tasks into a native toolUse step', async () => {
@@ -547,7 +596,7 @@ describe('rafExtension integration', () => {
     });
   });
 
-  it('handles session_before_compact, forwards images & systemPromptOptions, syncs shadowed read, and decorates idle CacheWarmer payloads', async () => {
+  it('handles session_before_compact, forwards images & systemPromptOptions, reads updated files, and decorates idle CacheWarmer payloads', async () => {
     const cwd = createTempDir();
     writeFileSync(join(cwd, 'notes.txt'), 'INITIAL_LINE = 1\n', 'utf8');
     const configPath = join(cwd, 'raf.json');
@@ -594,11 +643,10 @@ describe('rafExtension integration', () => {
     expect(Array.isArray(ctxRes?.messages[1]?.content)).toBe(true);
     expect(JSON.stringify(ctxRes?.messages[1]?.content)).toContain('"type":"image"');
 
-    // Modify notes.txt on disk and run shadowed read; verify ContextStore gets refreshed
+    // Check the file again after a change.
     writeFileSync(join(cwd, 'notes.txt'), 'UPDATED_LINE = 2\n', 'utf8');
     const toolCtx = { ...harness.ctx, tools: [], executeTool: vi.fn() } as unknown as ExtensionToolContext;
-    await harness.tools.get('read')?.execute('tc_sync', { path: 'notes.txt' } as never, undefined, undefined, toolCtx);
-    const grepAfter = await harness.tools.get('grep')?.execute(
+    const grepAfter = await harness.tools.get('raf_grep')?.execute(
       'tc_grep_sync',
       { pattern: 'UPDATED_LINE', documents: ['notes.txt'] } as never,
       undefined,

@@ -2,23 +2,28 @@
 
 Recursive AgentFold (RAF) as a [pi](https://github.com/earendil-works/pi) extension. When enabled, every root agent step is one native pi request: the AgentFold context replaces the transcript, the model answers it, and the engine folds the answer into a native tool call or the final answer. Branch specialists and the `llm_query` reader run inside the RAF tool call.
 
+**RAF starts off.** In this mode, RAF does not change the prompt, tools, model response, or compaction. It does not index the workspace or show a widget. Pi still keeps the existing conversation. The last `/raf on` or `/raf off` on the current session branch takes precedence over the default for new sessions.
+
 ## Install
 
-```
+Run these commands from the workspace root:
+
+```sh
+pnpm install --frozen-lockfile
 pi install ./packages/pi-extension
 ```
 
-or add the local path to `~/.pi/agent/settings.json`:
+Or add the absolute path to `~/.pi/agent/settings.json`:
 
 ```json
-{ "packages": ["./packages/pi-extension"] }
+{ "packages": ["/path/to/RecursiveAgentFold/packages/pi-extension"] }
 ```
 
 The package loads `@raf/engine/source` directly from this workspace via pi's `jiti` loader.
 
 ## Enable
 
-- `ctrl+shift+r` — toggle RAF for the session
+- `ctrl+shift+r` — toggle RAF for this session. Turning RAF off stops an active RAF run.
 - `ctrl+shift+s` or `/raf` — settings
 - `/raf on`, `/raf off`, `/raf status`
 - `enabledByDefault: true` in `~/.pi/agent/raf.json` starts new sessions on RAF
@@ -29,14 +34,14 @@ The root model is the native pi selection (`/model`, `ctrl+p`). RAF never change
 
 | pi mechanism | RAF role |
 |---|---|
-| `before_agent_start` | build the turn: index the workspace, restore carried-over state, `engine.begin()` |
-| `context_with_system` | replace the request with `C_t = (Q, T, S, I)` from `engine.prepareRootMessages()`; submit the previous native tool result and steering text into the fold state |
+| `before_agent_start` | capture the user request and attachments |
+| `context_with_system` | start the turn with the current pi instructions and tool selection. Send the folded context, tool results, and steering text to the model |
 | native model request | the root AgentFold call on the `/model` selection, with its thinking level |
 | `message_end` | `engine.next()` parses and folds; the message is replaced by a native `toolCall` (one RAF step) or the final answer |
 | native tool pipeline | executes its tools (search, grep, read, tally, llm_query, branch, …) and bridged native tools (`bash`, `edit`, MCP tools) with normal approvals |
 | custom entries | `raf-state` (fold state, board, documents) and `raf-run` (run totals) persist per branch point |
 
-Because pi sends the request natively, token usage, cost, cache-read tokens, retries, aborts, and session recording stay native. The engine adds two things only: the folded context and the tools.
+Pi owns root requests, retries, aborts, and session recording. RAF keeps pi's native tool definitions. If a name already exists, the RAF tool uses a separate name such as `raf_read`. The model still uses `read` in the RAF protocol. RAF sends regular file reads to the active pi built-in and virtual documents to the context store.
 
 ## Models
 
@@ -48,18 +53,21 @@ Because pi sends the request natively, token usage, cost, cache-read tokens, ret
 
 An empty subagent or reader setting inherits the root model. Reader and branch calls go through pi's provider registry, so auth, base URLs, and custom providers all apply.
 
-## UI
+## Terminal UI
 
-- **Header card** (startup, while enabled):
-  ```
-  RAF ctr+sh+S
-  ◉ glm-5.3-flash:max /model
-  ⑂ glm-5.3-flash:max /raf
-  ⟂ glm-5.3
-  ```
-- **Live agent tree** (above the editor, while a run is active): spinner per agent, depth-first tree, current action, step, folds, per-agent cache hit, tokens; rate-limit countdown when the provider throttles.
-- **Tool rows**: `branch` shows its specialist tree and reader scans; other RAF tools show a compact call header and expandable result.
-- **Run entry** in the transcript: final status, steps, folds, cache rates, cost, duration; expand for the answer preview.
+The dashboard sits above the editor. At rest it shows the model routes. During a run it shows the current action, active specialists, and reader activity. It switches to a stacked layout in narrow terminals.
+
+```text
+◢◤ RAF  Running                                     12.0s  ·  Esc stop
+◉ branch 2 tasks · 2 active · 1 reader scanning
+├─ engine  read src/index.ts
+╰─ docs    llm_query Find the configuration keys
+3 steps · 2 folds · 25K context · cache 72%
+```
+
+- Open `/raf` to change models, limits, or the **this session** switch. Settings save automatically. **On by default** applies to new sessions.
+- A countdown replaces the running label during provider backoff. A warning identifies a missing model and its fallback.
+- Expand a tool result to inspect the output. Expand the run summary for cache rates, errors, and an answer preview.
 
 ## Settings file
 
@@ -83,7 +91,7 @@ An empty subagent or reader setting inherits the root model. Reader and branch c
 |---|---|
 | `depth` | max `branch` recursion (1–3) |
 | `reserve` | reader window fraction kept free (0.10–0.50) |
-| `concurrency` | parallel `branch` specialist and `llm_query` chunk calls (1–8) |
+| `concurrency` | parallel `branch` specialist and `llm_query` chunk calls (1–32) |
 | `branchModel` / `branchThinking` | specialist tier |
 | `readerModel` | `llm_query` tier |
 | `deepStudy` | delegate repository-wide studies to scoped specialists |
@@ -91,7 +99,15 @@ An empty subagent or reader setting inherits the root model. Reader and branch c
 
 ## Notes
 
-- Turn state carries across runs: the fold state, research board, llm_query memo, and stored documents survive; a completed turn keeps external documents and drops branch reports.
+- RAF saves the fold state, research board, source paths, and a bounded set of reports. It reloads disk files after a restart. Reader memoization stays in memory.
 - A native tool result over ~6k characters is indexed as a context-store document; `write`/`edit` results re-index the changed file.
-- pi compaction is cancelled while a RAF turn is active; the engine keeps its own prompt under 60% of the root context window.
+- pi compaction is cancelled while a RAF turn is active; the engine targets 80% of the root context window.
 - When the root ends without an answer, saved specialist reports become the final report instead of an error.
+
+## Verify pi integration
+
+```sh
+pnpm --filter @raf/pi-extension test
+```
+
+`test/pi-harness.test.ts` runs the real pi CLI in RPC mode against a temporary local provider. It compares the native and disabled requests. It also checks tool dispatch, nested specialists, reader calls, session restart, and the transition back to native pi. No provider credentials are required. Set `RAF_PI_CLI` to an absolute path to another pi `dist/bundle/cli.js` to test that release.

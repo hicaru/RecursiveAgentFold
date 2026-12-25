@@ -1,3 +1,5 @@
+import { truncateToWidth } from '@earendil-works/pi-tui';
+
 /**
  * Shared formatting: numbers, glyphs, text shaping.
  *
@@ -91,7 +93,5 @@ export function plural(count: number, singular: string, pluralForm = `${singular
 
 /** Clip plain text to `width` glyphs, adding `…` when truncated. */
 export function clip(text: string, width: number): string {
-  if (text.length <= width) return text;
-  if (width <= 1) return '…';
-  return `${text.slice(0, width - 1)}…`;
+  return truncateToWidth(text, width);
 }

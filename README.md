@@ -2,6 +2,8 @@
 
 **Proactive context folding for long-horizon agents.** A TypeScript implementation of the AgentFold loop with recursive branches and a non-thinking reader for mega-large contexts — laid out so the provider prefix cache survives every fold.
 
+Use the [pi extension](packages/pi-extension/README.md) to run RAF inside pi. It starts off. Use `/raf on` to enable it and `/raf` to open settings.
+
 ![Recursive AgentFold benchmark overview](https://github.com/hicaru/RecursiveAgentFold/blob/master/img/bench-overview.png?raw=true)
 
 *58 tasks · 50 solved · 0.9202 mean score · 3.48 steps per task · $0.063 per task. Generated from `results/` by `img/render_overview.py`.*

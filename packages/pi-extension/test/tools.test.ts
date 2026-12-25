@@ -15,8 +15,8 @@ function tool(name: string, exposure: ToolInfo['exposure'] = 'direct'): ToolInfo
 }
 
 describe('tool surface', () => {
-  it('keeps engine tool names untouched so they replace the pi tool of the same name', () => {
-    expect(piToolName('grep')).toBe('grep');
+  it('maps only conflicting engine names to pi aliases', () => {
+    expect(piToolName('grep', new Map([['grep', 'raf_grep']]))).toBe('raf_grep');
     expect(piToolName('branch')).toBe('branch');
     expect(piToolName('read')).toBe('read');
     expect(piToolName('bash')).toBe('bash');

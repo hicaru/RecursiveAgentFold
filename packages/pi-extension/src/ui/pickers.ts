@@ -1,6 +1,6 @@
 import type { ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { getSelectListTheme } from '@earendil-works/pi-coding-agent';
-import { fuzzyFilter, Input, type SelectListTheme, type SelectItem, SelectList, type TUI, type KeybindingsManager } from '@earendil-works/pi-tui';
+import { fuzzyFilter, truncateToWidth, Input, type SelectListTheme, type SelectItem, SelectList, type TUI, type KeybindingsManager } from '@earendil-works/pi-tui';
 import type { ChatModel } from '../llm.js';
 import { modelSpec } from '../llm.js';
 
@@ -103,7 +103,7 @@ export function modelPicker(opts: PickerOptions) {
       const lines = [theme.fg('accent', theme.bold(opts.title)), input.render(width)[0] ?? '', ''];
       lines.push(...list.render(width));
       lines.push('', theme.fg('dim', 'type to filter · ↑↓ move · enter select · esc back'));
-      return lines;
+      return lines.map((line) => truncateToWidth(line, width));
     },
     handleInput(data: string): void {
       if (keybindings.matches(data, 'tui.select.up') || keybindings.matches(data, 'tui.select.down')) {
@@ -115,8 +115,7 @@ export function modelPicker(opts: PickerOptions) {
           opts.onSelect(selected.value === ROOT_VALUE ? '' : selected.value);
           return;
         }
-        closed = true;
-        opts.onCancel();
+        return;
       } else if (keybindings.matches(data, 'tui.select.cancel')) {
         closed = true;
         opts.onCancel();

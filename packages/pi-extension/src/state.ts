@@ -1,3 +1,4 @@
+import { getCurrentSystemMessage, getSystemMessageText } from '@earendil-works/pi-ai';
 import type { AgentMessage } from './pi-types.js';
 import {
   BRANCH_REPORT_ID_PREFIX,
@@ -30,6 +31,9 @@ export interface StoredDoc {
   readonly text: string;
   /** False for documents that are re-read from disk (workspace files). */
   readonly persist: boolean;
+  readonly absPath?: string;
+  readonly mtimeMs?: number;
+  readonly byteSize?: number;
 }
 
 export type TurnStatus = 'done' | 'aborted' | 'error';
@@ -46,6 +50,7 @@ export interface PersistedState {
   readonly initialBoardSnapshot?: string;
   readonly initialBoardRev?: number;
   readonly sources?: readonly string[];
+  readonly sourcePrefixes?: Readonly<Record<string, string>>;
   readonly docSeq?: number;
   readonly board?: ResearchBoardSnapshot;
   readonly pending?: PendingCall;
@@ -65,6 +70,7 @@ export class SessionState {
   board = new ResearchBoard();
   readonly docs = new Map<string, StoredDoc>();
   readonly sources = new Set<string>();
+  readonly sourcePrefixes = new Map<string, string>();
   workspaceIngested = false;
   docSeq = 0;
   rootState?: FoldStateSnapshot;
@@ -89,6 +95,7 @@ export class SessionState {
     this.board = new ResearchBoard();
     this.docs.clear();
     this.sources.clear();
+    this.sourcePrefixes.clear();
     this.workspaceIngested = false;
     this.docSeq = 0;
     this.cache.memo.clear();
@@ -112,7 +119,11 @@ export class SessionState {
     this.initialDocRevs = state.initialDocRevs;
     this.initialBoardSnapshot = state.initialBoardSnapshot;
     this.initialBoardRev = state.initialBoardRev;
-    for (const s of state.sources ?? []) this.sources.add(s);
+    for (const source of state.sources ?? []) {
+      this.sources.add(source);
+      const prefix = state.sourcePrefixes?.[source];
+      if (typeof prefix === 'string') this.sourcePrefixes.set(source, prefix);
+    }
     this.pending = state.pending;
     if (state.board !== undefined) {
       try {
@@ -170,6 +181,7 @@ export class SessionState {
       ...(this.initialBoardSnapshot !== undefined ? { initialBoardSnapshot: this.initialBoardSnapshot } : {}),
       ...(this.initialBoardRev !== undefined ? { initialBoardRev: this.initialBoardRev } : {}),
       ...(this.sources.size > 0 ? { sources: [...this.sources] } : {}),
+      ...(this.sourcePrefixes.size > 0 ? { sourcePrefixes: Object.fromEntries(this.sourcePrefixes) } : {}),
       ...(this.docSeq > 0 ? { docSeq: this.docSeq } : {}),
       ...(board !== undefined ? { board } : {}),
       ...(this.pending !== undefined ? { pending: this.pending } : {}),
@@ -202,21 +214,15 @@ export function buildCompactionSummary(session: SessionState): string {
   return combined.length > 12_000 ? `${combined.slice(0, 11_997)}...` : combined;
 }
 
-/** Extract host project_context, skills, and addendum sections from Pi messages or systemPromptOptions. */
-export function extractHostInstructions(messages: readonly unknown[], systemPromptOptions?: unknown): string {
+/** Replay pi's prompt sections. RAF supplies its own tool list. */
+export function extractHostInstructions(messages: readonly AgentMessage[], systemPromptOptions?: unknown): string {
+  const head = getCurrentSystemMessage(messages);
+  if (head !== undefined) {
+    const { tools: _tools, ...sections } = head.sections ?? {};
+    return getSystemMessageText({ ...head, sections });
+  }
   const merged: Record<string, string> = {};
   const keys = ['project_context', 'skills', 'addendum'] as const;
-  for (const msg of messages) {
-    if (msg === null || typeof msg !== 'object') continue;
-    const rec = msg as { readonly role?: unknown; readonly sections?: unknown };
-    if (rec.role !== 'system' || rec.sections === null || typeof rec.sections !== 'object') continue;
-    const sections = rec.sections as Record<string, unknown>;
-    for (const k of keys) {
-      const val = sections[k];
-      if (val === null) delete merged[k];
-      else if (typeof val === 'string' && val.trim() !== '') merged[k] = val.trim();
-    }
-  }
   if (systemPromptOptions !== null && typeof systemPromptOptions === 'object') {
     if (
       'sections' in systemPromptOptions &&
@@ -290,7 +296,31 @@ export function asPersistedState(data: unknown): PersistedState | undefined {
   const rec = data as Record<string, unknown>;
   if (rec.version !== 1) return undefined;
   if (rec.status !== 'done' && rec.status !== 'aborted' && rec.status !== 'error') return undefined;
-  return data as PersistedState;
+  const state = data as PersistedState;
+  for (const list of [state.initialDocIds, state.sources]) {
+    if (list !== undefined && (!Array.isArray(list) || !list.every((value) => typeof value === 'string'))) return undefined;
+  }
+  for (const value of [state.initialQuestion, state.initialManifest, state.initialBoardSnapshot]) {
+    if (value !== undefined && typeof value !== 'string') return undefined;
+  }
+  const root = state.rootState;
+  if (root !== undefined) {
+    if (!Array.isArray(root?.blocks)) return undefined;
+    let next = 0;
+    for (const block of root.blocks) {
+      if (block?.from !== next || !Number.isSafeInteger(block.to) || block.to < next || typeof block.summary !== 'string') return undefined;
+      next = block.to + 1;
+    }
+    const latest = root.latest;
+    if (latest !== undefined && (latest?.step !== next || typeof latest.observation !== 'string' ||
+      typeof latest.motivation !== 'string' || typeof latest.action?.name !== 'string')) return undefined;
+  }
+  for (const doc of Object.values(state.docs ?? {})) {
+    if (typeof doc?.title !== 'string' || typeof doc.text !== 'string') return undefined;
+  }
+  if (state.pending !== undefined && (typeof state.pending?.callId !== 'string' || !Number.isSafeInteger(state.pending.step) ||
+    (state.pending.callIds !== undefined && !Array.isArray(state.pending.callIds)))) return undefined;
+  return state;
 }
 
 /** Text of any message-like object's content blocks. */

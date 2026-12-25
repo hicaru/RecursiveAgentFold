@@ -1,11 +1,11 @@
 import type { ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { getSettingsListTheme } from '@earendil-works/pi-coding-agent';
-import { Container, type KeybindingsManager, SettingsList, type SettingItem, type TUI } from '@earendil-works/pi-tui';
-import { sanitizeConfig, THINKING_LEVELS, type RafConfig } from '../config.js';
+import { Container, truncateToWidth, type KeybindingsManager, SettingsList, type SettingItem, type TUI } from '@earendil-works/pi-tui';
+import { CONCURRENCY_RANGE, RESERVE_RANGE, sanitizeConfig, THINKING_LEVELS, type RafConfig } from '../config.js';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import { resolveRoutes, type Routes } from '../routes.js';
 import { availableModels, modelItems, modelPicker } from './pickers.js';
-import { shortModel } from './format.js';
+import { percent, shortModel } from './format.js';
 
 const ON_OFF = Object.freeze(['on', 'off'] as const);
 
@@ -19,6 +19,8 @@ export async function openRafSettings(
   config: RafConfig,
   routes: Routes | undefined,
   onApply: (next: RafConfig) => void,
+  enabled: boolean,
+  onToggle: (enabled: boolean) => void,
 ): Promise<void> {
   if (ctx.mode !== 'tui') {
     ctx.ui.notify('/raf needs the interactive terminal UI', 'error');
@@ -33,6 +35,8 @@ export async function openRafSettings(
     const commitDraft = (next: RafConfig): void => {
       draft = sanitizeConfig(next);
       activeRoutes = resolveRoutes(ctx, draft) ?? activeRoutes;
+      const thinking = items.find((item) => item.id === 'branchThinking');
+      if (thinking) thinking.values = branchLevels();
       onApply(draft);
     };
 
@@ -64,47 +68,47 @@ export async function openRafSettings(
     const items: SettingItem[] = [
       {
         id: 'branchModel',
-        label: 'subagent model',
+        label: 'branch model',
         description: 'Model for branch specialists. Empty = the root model.',
         currentValue: draft.branchModel === '' ? '(root)' : shortModel(draft.branchModel),
         submenu: modelSubmenu(
-          'branch (subagent) model',
+          'Branch model',
           () => draft.branchModel,
           (spec) => ({ ...draft, branchModel: spec }),
         ),
       },
       {
         id: 'branchThinking',
-        label: 'subagent thinking',
+        label: 'branch thinking',
         description: 'Reasoning effort for branch specialists. inherit = the root level.',
         currentValue: draft.branchThinking,
         values: branchLevels(),
       },
       {
         id: 'readerModel',
-        label: 'llm_query model',
+        label: 'reader model',
         description: 'Non-thinking reader for llm_query chunk scans. Empty = the root model.',
         currentValue: draft.readerModel === '' ? '(root)' : shortModel(draft.readerModel),
         submenu: modelSubmenu(
-          'llm_query reader model',
+          'Reader model',
           () => draft.readerModel,
           (spec) => ({ ...draft, readerModel: spec }),
         ),
       },
-      { id: 'depth', label: 'fold depth', description: 'Max branch recursion depth.', currentValue: String(config.depth), values: ['1', '2', '3'] },
+      { id: 'depth', label: 'branch depth', description: 'Max branch recursion depth.', currentValue: String(config.depth), values: ['1', '2', '3'] },
       {
         id: 'reserve',
         label: 'reader reserve',
         description: 'Reader window fraction kept free. Smaller = bigger chunks.',
-        currentValue: config.reserve.toFixed(2),
-        values: ['0.10', '0.15', '0.20', '0.25', '0.30', '0.35', '0.40', '0.45', '0.50'],
+        currentValue: percent(config.reserve),
+        values: Array.from({ length: 9 }, (_, i) => percent(RESERVE_RANGE.min + i * RESERVE_RANGE.step)),
       },
       {
         id: 'concurrency',
-        label: 'readers',
+        label: 'parallel calls',
         description: 'Parallel branch and llm_query calls.',
         currentValue: String(config.concurrency),
-        values: ['1', '2', '4', '8', '12', '16', '24', '32'],
+        values: Array.from({ length: CONCURRENCY_RANGE.max }, (_, i) => String(i + 1)),
       },
       {
         id: 'deepStudy',
@@ -118,6 +122,13 @@ export async function openRafSettings(
         label: 'index workspace',
         description: 'Add workspace files to the RAF context store at run start.',
         currentValue: onOff(config.indexWorkspace),
+        values: [...ON_OFF],
+      },
+      {
+        id: 'enabled',
+        label: 'this session',
+        description: 'Turn RAF on or off. Turning it off stops the current RAF run.',
+        currentValue: onOff(enabled),
         values: [...ON_OFF],
       },
       {
@@ -138,7 +149,7 @@ export async function openRafSettings(
           commitDraft({ ...draft, depth: Number(newValue) });
           return;
         case 'reserve':
-          commitDraft({ ...draft, reserve: Number(newValue) });
+          commitDraft({ ...draft, reserve: Number.parseInt(newValue, 10) / 100 });
           return;
         case 'concurrency':
           commitDraft({ ...draft, concurrency: Number(newValue) });
@@ -148,6 +159,9 @@ export async function openRafSettings(
           return;
         case 'indexWorkspace':
           commitDraft({ ...draft, indexWorkspace: newValue === 'on' });
+          return;
+        case 'enabled':
+          onToggle(newValue === 'on');
           return;
         case 'enabledByDefault':
           commitDraft({ ...draft, enabledByDefault: newValue === 'on' });
@@ -161,9 +175,15 @@ export async function openRafSettings(
 
     const header = {
       render(width: number): string[] {
-        const root = routes?.root.spec ?? '(no model)';
-        const lines = [theme.fg('accent', theme.bold('Recursive AgentFold')), theme.fg('muted', `root ${root} — set by /model`), ''];
-        return lines;
+        const root = activeRoutes?.root.spec ?? '(no model)';
+        const lines = [
+          `${theme.fg('accent', theme.bold('◢◤ RAF'))}  ${theme.bold('Settings')}  ${theme.fg('dim', 'Auto-save')}`,
+          `${theme.fg('toolTitle', '◉ root')} ${root}  ${theme.fg('dim', '/model')}`,
+        ];
+        const missing = activeRoutes?.branch.missing ?? activeRoutes?.reader.missing;
+        if (missing) lines.push(theme.fg('warning', `! Unknown model ${missing} · using root`));
+        lines.push('');
+        return lines.map((line) => truncateToWidth(line, width));
       },
       invalidate(): void {},
     };
@@ -172,8 +192,9 @@ export async function openRafSettings(
 
     return {
       capturesViewportInput: list.capturesViewportInput,
+      handleMouse: container.handleMouse.bind(container),
       render(width: number): string[] {
-        return container.render(width);
+        return container.render(width).map((line) => truncateToWidth(line, width));
       },
       invalidate(): void {
         container.invalidate();

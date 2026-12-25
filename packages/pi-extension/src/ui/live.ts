@@ -1,146 +1,132 @@
-/**
- * RAF live TUI widgets — numbers, not meters.
- *
- * House rules:
- *  - every measurable value is a plain number with a short unit (`72%`, `253k`)
- *  - no progress bars, no box art, no duplicated counters
- *  - the root model's own parameters (model, tokens, cost) already live in pi's
- *    footer, so the widgets here only show what pi cannot: RAF agent activity.
- */
 import type { Theme } from '@earendil-works/pi-coding-agent';
-import { truncateToWidth } from '@earendil-works/pi-tui';
-import type { TUI } from '@earendil-works/pi-tui';
-import type { Routes } from '../routes.js';
-import { cacheRate, type AgentSnapshot, type RunTracker } from '../tracker.js';
-import {
-  duration,
-  joinParts,
-  percent,
-  shortModel,
-  tokens,
-} from './format.js';
+import { truncateToWidth, visibleWidth, type TUI } from '@earendil-works/pi-tui';
+import type { Route, Routes } from '../routes.js';
+import { cacheRate, oneLine, type AgentSnapshot, type RunTracker } from '../tracker.js';
+import { duration, joinParts, percent, plural, roleGlyph, shortModel, tokens } from './format.js';
 
-const TICK_MS = 250;
-const ROUTE_INDENT = '    ';
+const MAX_LIVE_ROWS = 3;
+const ROLES = Object.freeze(['root', 'branch', 'reader'] as const);
 
-function modelLabel(spec: string, thinking: string): string {
-  const name = shortModel(spec);
-  return thinking === 'off' || thinking === '' ? name : `${name}:${thinking}`;
+function modelLabel(route: Route): string {
+  const model = shortModel(route.spec);
+  return route.thinking === 'off' ? model : `${model}:${route.thinking}`;
 }
 
-function rootTelemetryParts(root: AgentSnapshot | undefined): string[] {
-  if (root === undefined || root.steps <= 0) return [];
-  const parts: string[] = [`s${root.step}/${root.steps}`];
-  if (root.folds > 0) parts.push(`f${root.folds}`);
-  if (root.blocks > 0) parts.push(`${root.blocks}b`);
-  const rate = cacheRate([
-    {
-      calls: root.calls,
-      promptTokens: root.promptTokens,
-      cachedTokens: root.cachedTokens,
-      completionTokens: root.completionTokens,
-      costUsd: 0,
-    },
+function withHint(left: string, width: number, ...hints: string[]): string {
+  const room = width - visibleWidth(left);
+  for (const hint of hints) {
+    const gap = room - visibleWidth(hint);
+    if (gap >= 2) return `${left}${' '.repeat(gap)}${hint}`;
+  }
+  return left;
+}
+
+/** Use one row for the routes if all three labels fit. */
+function routeLines(theme: Theme, routes: Routes, width: number): string[] {
+  const rows = ROLES.map((role) => {
+    const glyph = roleGlyph(role === 'reader' ? 'llm_query' : role);
+    const label = theme.fg('toolTitle', `${glyph} ${role}`);
+    return `${label} ${modelLabel(routes[role])}`;
+  });
+  const inline = rows.join(theme.fg('dim', '  ·  '));
+  const lines = visibleWidth(inline) <= width ? [inline] : rows;
+  for (const role of ROLES) {
+    const missing = routes[role].missing;
+    if (missing) lines.push(theme.fg('warning', `! ${role} uses root · unknown model ${missing}`));
+  }
+  return lines;
+}
+
+function activityLines(theme: Theme, agents: readonly AgentSnapshot[], readers: number): string[] {
+  const root = agents.find((agent) => agent.depth === 0);
+  const running = agents.filter((agent) => agent.depth > 0 && agent.status === 'running');
+  const summary = joinParts([
+    root?.action ?? 'preparing',
+    running.length > 0 && `${running.length} active`,
+    readers > 0 && `${plural(readers, 'reader')} scanning`,
   ]);
-  if (rate !== undefined) parts.push(`cache ${percent(rate)}`);
-  const contextSize = root.contextTokens > 0 ? root.contextTokens : root.promptTokens + root.completionTokens;
-  if (contextSize > 0) parts.push(tokens(contextSize));
-  return parts;
+  const lines = [`${theme.fg('toolTitle', roleGlyph('root'))} ${oneLine(summary)}`];
+  for (const [index, agent] of running.slice(0, MAX_LIVE_ROWS).entries()) {
+    const rail = index === running.length - 1 ? '╰─' : '├─';
+    const scope = oneLine(agent.scope || agent.name, 32);
+    const action = oneLine(agent.action ?? 'preparing');
+    lines.push(`${theme.fg('dim', rail)} ${theme.bold(scope)} ${theme.fg('muted', action)}`);
+  }
+  if (running.length > MAX_LIVE_ROWS) lines.push(theme.fg('dim', `╰─ +${running.length - MAX_LIVE_ROWS} more`));
+  return lines;
 }
 
-/** RAF status & route lines rendered directly above the editor. */
-export function headerLines(
-  theme: Theme,
-  routes: Routes,
-  width: number,
-  rootAgent?: AgentSnapshot,
-): string[] {
-  const branchNote = routes.branch.missing === undefined ? '/raf' : `/raf · ! unknown ${routes.branch.missing}`;
-  const readerNote = routes.reader.missing === undefined ? '' : ` ${theme.fg('dim', `! unknown ${routes.reader.missing}`)}`;
-  const telemetry = rootTelemetryParts(rootAgent);
-  const telemetrySuffix = telemetry.length > 0 ? ` ${theme.fg('muted', `· ${joinParts(telemetry)}`)}` : '';
-  return [
-    truncateToWidth(`${theme.fg('accent', theme.bold('RAF'))} ${theme.fg('dim', 'ctr+sh+S')}${telemetrySuffix}`, width),
-    truncateToWidth(`${ROUTE_INDENT}${theme.fg('toolTitle', '◉')} ${modelLabel(routes.root.spec, routes.root.thinking)} ${theme.fg('dim', '/model')}`, width),
-    truncateToWidth(`${ROUTE_INDENT}${theme.fg('toolTitle', '⑂')} ${modelLabel(routes.branch.spec, routes.branch.thinking)} ${theme.fg('dim', branchNote)}`, width),
-    truncateToWidth(`${ROUTE_INDENT}${theme.fg('toolTitle', '⟂')} ${shortModel(routes.reader.spec)}${readerNote}`, width),
-  ];
-}
-
-/**
- * Persistent RAF status & routes widget placed directly above the editor (`aboveEditor`).
- * Merges live root telemetry onto the `RAF ctr+sh+S` header line without duplicating
- * pi's `Working` spinner or `BR branch` sub-agent trees.
- */
+/** Show the model routes at rest. Show live work in the same space during a run. */
 export class RafWidget {
-  private readonly tracker: RunTracker;
-  private readonly getRoutes: () => Routes | undefined;
-  private readonly tui: TUI;
-  private readonly theme: Theme;
   private readonly unsubscribe: () => void;
-  private timer: ReturnType<typeof setInterval> | undefined;
+  private timer?: ReturnType<typeof setInterval>;
 
   constructor(
-    tracker: RunTracker,
-    getRoutes: () => Routes | undefined,
-    tui: TUI,
-    theme: Theme,
+    private readonly tracker: RunTracker,
+    private readonly getRoutes: () => Routes | undefined,
+    private readonly tui: TUI,
+    private readonly theme: Theme,
   ) {
-    this.tracker = tracker;
-    this.getRoutes = getRoutes;
-    this.tui = tui;
-    this.theme = theme;
-    this.unsubscribe = tracker.subscribe(() => this.onChange());
+    this.unsubscribe = tracker.subscribe(() => this.update());
     this.syncTimer();
   }
 
   private syncTimer(): void {
-    const throttle = this.tracker.rateLimitRemaining(Date.now()) > 0;
-    if (throttle) {
-      if (this.timer === undefined) {
-        this.timer = setInterval(() => {
-          this.syncTimer();
-          this.tui.requestRender();
-        }, TICK_MS);
-        this.timer.unref?.();
-      }
+    if (this.tracker.active || this.tracker.rateLimitRemaining(Date.now()) > 0) {
+      if (this.timer !== undefined) return;
+      this.timer = setInterval(() => this.update(), 1000);
+      this.timer.unref?.();
     } else if (this.timer !== undefined) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
   }
 
-  private onChange(): void {
+  private update(): void {
     this.syncTimer();
     this.tui.requestRender();
   }
 
   dispose(): void {
     this.unsubscribe();
-    if (this.timer !== undefined) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
+    if (this.timer !== undefined) clearInterval(this.timer);
+    this.timer = undefined;
   }
 
   invalidate(): void {}
 
   render(width: number): string[] {
     const routes = this.getRoutes();
-    if (routes === undefined) return [];
-    const rootAgent = this.tracker.agentTree().find((agent) => agent.depth === 0);
-    const lines = headerLines(this.theme, routes, width, rootAgent);
-    const waiting = this.tracker.rateLimitRemaining(Date.now());
-    if (waiting > 0) {
-      lines.push(
-        truncateToWidth(
-          `${ROUTE_INDENT}${this.theme.fg('warning', `⏳ rate limit · ${duration(waiting)} left`)}`,
-          width,
-        ),
-      );
+    if (!routes || width < 1) return [];
+    const { tracker, theme } = this;
+    const now = Date.now();
+    const waiting = tracker.rateLimitRemaining(now);
+    const run = tracker.runTotals();
+    const title = theme.fg('accent', theme.bold('◢◤ RAF'));
+    const status = waiting > 0 ? theme.fg('warning', `Retry in ${Math.ceil(waiting / 1000)}s`)
+      : tracker.active ? theme.fg('accent', 'Running')
+      : tracker.status === 'error' ? theme.fg('error', '✗ Failed')
+      : tracker.status === 'aborted' ? theme.fg('warning', 'Stopped')
+      : theme.fg('success', tracker.status === 'done' ? '✓ Done' : '● On');
+    const heading = `${title}  ${status}`;
+    const lines = [tracker.active
+      ? withHint(heading, width, theme.fg('dim', `${duration(now - tracker.runStart)}  ·  Esc stop`))
+      : withHint(heading, width, theme.fg('dim', 'Ctrl+Shift+S settings  ·  Ctrl+Shift+R off'), theme.fg('dim', '/raf  ·  /raf off'))];
+    if (tracker.active) {
+      const agents = tracker.agentTree();
+      lines.push(...activityLines(theme, agents, tracker.activeReaders));
+      const context = agents.find((agent) => agent.depth === 0)?.contextTokens ?? 0;
+      const rate = cacheRate([run.roles.root]);
+      const metrics = joinParts([
+        plural(run.steps, 'step'), plural(run.folds, 'fold'),
+        context > 0 && `${tokens(context)} context`,
+        rate !== undefined && `cache ${percent(rate)}`,
+        run.queryChunks > 0 && plural(run.queryChunks, 'chunk'),
+      ]);
+      lines.push(theme.fg('muted', metrics));
+    } else {
+      lines.push(...routeLines(theme, routes, width));
     }
-    return lines;
+    return lines.map((line) => truncateToWidth(line, width));
   }
 }
-
-export { RafWidget as AgentsWidget };

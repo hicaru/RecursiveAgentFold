@@ -163,6 +163,25 @@ describe('llm mappers', () => {
     ).rejects.toThrow('step timeout after 300000 ms');
   });
 
+  it('does not decorate unrelated requests and counts image cache markers in the budget', () => {
+    const explicit = { ...model, api: 'anthropic-messages' } as never;
+    const segments = ['one', 'two'].map((text) => ({ text, cacheBreakpoint: true }));
+    const messages: ChatMessage[] = [{ role: 'user', content: 'onetwo', segments }];
+    const marker = { cache_control: { type: 'ephemeral', ttl: '1h' } };
+    const first = { type: 'text', text: 'different', ...marker };
+    const last = { type: 'text', text: 'two' };
+    const payload = {
+      system: [marker], tools: [marker],
+      messages: [{ role: 'user', content: [first, last, { type: 'image', ...marker }] }],
+    };
+    expect(applyCacheBreakpointsToPayload(payload, messages, explicit)).toBeUndefined();
+    expect(first).toMatchObject(marker);
+    first.text = 'one';
+    applyCacheBreakpointsToPayload(payload, messages, explicit);
+    expect(first).not.toHaveProperty('cache_control');
+    expect(last).toMatchObject(marker);
+  });
+
   it('detects compat.cacheControlFormat, emits 1-segment user block array, preserves ttl: 1h, and attaches images', () => {
     const compatModel = {
       id: 'custom-claude',

@@ -1,4 +1,5 @@
 import type { AgentEvent } from '@raf/engine/source';
+import type { TurnStatus } from './state.js';
 
 /** Usage roles that RAF reports separately. */
 export const ROLES = Object.freeze(['root', 'branch', 'llm_query'] as const);
@@ -197,8 +198,7 @@ interface CallState {
 
 /**
  * Folds the engine event stream into a live agent tree and run totals.
- * Root tool calls run one at a time, so every sub-agent that starts during a
- * call belongs to that call.
+ * Use the caller ID to separate concurrent tool calls.
  */
 export class RunTracker {
   private agents = new Map<string, AgentNode>();
@@ -207,7 +207,7 @@ export class RunTracker {
   private run: RunTotals = emptyTotals();
   private readonly session: RunTotals = emptyTotals();
   private runStartedAt = 0;
-  private runEndedAt: number | undefined;
+  private outcome?: TurnStatus;
   private runActive = false;
   private readonly listeners = new Set<() => void>();
   private rateLimitedUntil = 0;
@@ -229,16 +229,16 @@ export class RunTracker {
     this.currentCall = undefined;
     this.run = emptyTotals();
     this.runStartedAt = now;
-    this.runEndedAt = undefined;
+    this.outcome = undefined;
     this.runActive = true;
     this.changed();
   }
 
   /** End the run and add its totals to the session totals. */
-  endRun(now = Date.now()): void {
+  endRun(status: TurnStatus = 'done'): void {
     if (!this.runActive) return;
     this.runActive = false;
-    this.runEndedAt = now;
+    this.outcome = status;
     mergeTotals(this.session, this.run);
     this.changed();
   }
@@ -281,15 +281,15 @@ export class RunTracker {
   }
 
   /** Count one reader (llm_query chunk) call that started. */
-  readerStarted(): void {
-    const call = this.currentCall === undefined ? undefined : this.calls.get(this.currentCall);
+  readerStarted(callId = this.currentCall): void {
+    const call = callId === undefined ? undefined : this.calls.get(callId);
     if (call !== undefined) call.readerActive += 1;
     this.changed();
   }
 
   /** Count one reader call that ended. */
-  readerEnded(): void {
-    const call = this.currentCall === undefined ? undefined : this.calls.get(this.currentCall);
+  readerEnded(callId = this.currentCall): void {
+    const call = callId === undefined ? undefined : this.calls.get(callId);
     if (call !== undefined) {
       call.readerActive = Math.max(0, call.readerActive - 1);
       call.readerDone += 1;
@@ -298,7 +298,7 @@ export class RunTracker {
   }
 
   /** Apply one engine event. */
-  apply(event: AgentEvent, now = Date.now()): void {
+  apply(event: AgentEvent, now = Date.now(), callId = this.currentCall): void {
     switch (event.type) {
       case 'run_start': {
         const existing = this.agents.get(event.agent);
@@ -324,7 +324,7 @@ export class RunTracker {
           endedAt: undefined,
           terminated: undefined,
           answer: undefined,
-          callId: event.depth > 0 ? this.currentCall : undefined,
+          callId: event.depth > 0 ? callId : undefined,
           log: [],
         };
         node.task = oneLine(event.question, 400);
@@ -448,7 +448,7 @@ export class RunTracker {
           chunkTokens: event.chunkTokens,
           calls: event.calls ?? 0,
         };
-        const call = this.currentCall === undefined ? undefined : this.calls.get(this.currentCall);
+        const call = callId === undefined ? undefined : this.calls.get(callId);
         call?.queries.push(snapshot);
         const node = this.agents.get(event.agent);
         if (node !== undefined) {
@@ -488,8 +488,16 @@ export class RunTracker {
     return this.runStartedAt;
   }
 
-  get runEnd(): number | undefined {
-    return this.runEndedAt;
+  get status(): TurnStatus | undefined {
+    return this.outcome;
+  }
+
+  get activeReaders(): number {
+    let count = 0;
+    for (const call of this.calls.values()) {
+      if (call.endedAt === undefined) count += call.readerActive;
+    }
+    return count;
   }
 
   /** Totals of the current (or last) run. */

@@ -556,6 +556,73 @@ describe('RafTurn end-to-end', () => {
     turn.finish('done');
   });
 
+  it('recovers an interrupted first call once, including images from the native tool', async () => {
+    const cwd = createWorkspace();
+    const { registry } = createScriptedRegistry({});
+    const ctx = createExtensionContext(cwd, registry);
+    const config = sanitizeConfig({ deepStudy: true });
+    const routes = resolveRoutes(ctx, config);
+    if (!routes) throw new Error('Missing fixture model');
+    const root = { ...routes.root, model: { ...routes.root.model, input: ['text', 'image'] as ChatModel['input'] } };
+    const session = new SessionState();
+    const init = {
+      ctx, config, routes: { ...routes, root }, session, tracker: new RunTracker(), prompt: 'Inspect the picture.',
+      nativeTools: [makeToolInfo('picture', { type: 'object', properties: {} })], history: [],
+    };
+    const first = await RafTurn.create(init);
+    expect(first.prepareRequest([])[0]?.content).toContain('assign separate scopes');
+    const outcome = await first.acceptResponse(makeAssistant(ROOT_MODEL,
+      '<motivation>Inspect.</motivation><tool_call>{"name":"picture","arguments":{}}</tool_call>',
+    ), undefined);
+    if (outcome?.kind !== 'tool') throw new Error('Expected a tool call');
+    first.finish('aborted');
+    const saved = session.snapshot('aborted');
+    expect(saved.pending?.step).toBe(0);
+    const restored = new SessionState();
+    restored.restore(saved);
+    const history: AgentMessage[] = [outcome.replacement, {
+      role: 'toolResult', toolCallId: saved.pending?.callId ?? '', toolName: 'picture', isError: false, timestamp: 1,
+      content: [{ type: 'image', data: 'QUJD', mimeType: 'image/png' }, { type: 'text', text: 'native-result' }],
+    }];
+    const next = await RafTurn.create({ ...init, history, session: restored, prompt: 'Continue.' });
+    const request = JSON.stringify(next.prepareRequest(history));
+    expect(request).toContain('native-result');
+    expect(request).toContain('QUJD');
+    expect(restored.pending).toBeUndefined();
+    next.finish('aborted');
+    expect(restored.snapshot('aborted').pending).toBeUndefined();
+  });
+
+  it('refreshes changed and deleted files across turns and restores explicit sources by prefix', async () => {
+    const cwd = createWorkspace();
+    const file = join(cwd, 'alpha.ts');
+    const { registry } = createScriptedRegistry({});
+    const ctx = createExtensionContext(cwd, registry);
+    const config = sanitizeConfig({ indexWorkspace: false });
+    const routes = resolveRoutes(ctx, config);
+    if (!routes) throw new Error('Missing fixture model');
+    const session = new SessionState();
+    const init = { ctx, config, routes, session, tracker: new RunTracker(), prompt: 'Study', nativeTools: [], history: [] };
+    const first = await RafTurn.create(init);
+    const toolCtx = { ...ctx, tools: [], executeTool: vi.fn() } as unknown as ExtensionToolContext;
+    await first.executeTool('add_document', { path: file, id_prefix: 'manual' }, 'tc', undefined, undefined, toolCtx);
+    first.finish('done');
+    const saved = session.snapshot('done');
+    expect(saved.docs).toBeUndefined();
+    writeFileSync(file, 'newer content');
+    const second = await RafTurn.create(init);
+    expect(session.docs.get('manual/alpha.ts')?.text).toBe('newer content');
+    second.finish('done');
+    const restored = new SessionState();
+    restored.restore(saved);
+    const third = await RafTurn.create({ ...init, session: restored });
+    expect(restored.docs.get('manual/alpha.ts')?.text).toBe('newer content');
+    rmSync(file);
+    third.indexResult('bash', {}, '', false);
+    expect(restored.docs.has('manual/alpha.ts')).toBe(false);
+    third.finish('done');
+  });
+
   it('preserves byte-identical Zone 1 across Turn 1 -> Turn 2 with 300 workspace files under 64KB state and isolates subagent cwd', async () => {
     const cwd = createWorkspace();
     const subDir = mkdtempSync(join(tmpdir(), 'raf-pi-subcwd-'));

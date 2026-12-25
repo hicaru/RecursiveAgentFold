@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { AssistantMessage, ImageContent, JsonObject, JsonValue, Message, ThinkingContent, ToolCall, Usage } from '@earendil-works/pi-ai';
 import type {
@@ -14,7 +14,10 @@ import {
   BRANCH_REPORT_ID_PREFIX,
   ContextStore,
   defaultRateLimitRegistry,
+  documentExtFromPath,
   extractPromptPaths,
+  isSensitivePath,
+  MAX_SINGLE_FILE_BYTES,
   MTIME_FRESHNESS_WINDOW_MS,
   normalizeBranchArguments,
   RecursiveAgentFold,
@@ -56,7 +59,6 @@ const MAX_INVALID_TOTAL = 6;
 const MAX_REASONING_TOKENS = 32_000;
 const MAX_OBSERVATION_TOKENS = 6400;
 const WORKSPACE_MAX_FILES = 1200;
-const WORKSPACE_MAX_FILE_BYTES = 8 * 1024 * 1024;
 /** Native tool results longer than this are indexed as documents. */
 const INDEX_RESULT_MIN_CHARS = 6000;
 const UPDATE_INTERVAL_MS = 150;
@@ -78,7 +80,7 @@ export const RAF_DOC_TOOL_OPTIONS = Object.freeze({
   maxGrepMatches: 100,
 });
 
-/** RAF built-in tools. They register under bare names and shadow matching pi tools. */
+/** The engine uses these names even if pi already owns one. */
 export const RAF_TOOL_NAMES = Object.freeze([
   'llm_query',
   'add_document',
@@ -115,12 +117,13 @@ const BLOCKED_BRIDGE_TOOLS: ReadonlySet<string> = new Set(
 const RAF_NAME_SET: ReadonlySet<string> = new Set(RAF_TOOL_NAMES);
 
 /** Return the pi tool name for an engine tool name. */
-export function piToolName(engineName: string): string {
-  return engineName;
+export function piToolName(engineName: string, names?: ReadonlyMap<string, string>): string {
+  return names?.get(engineName) ?? engineName;
 }
 
 export interface BridgeableToolsOptions {
   readonly forSubagent?: boolean;
+  readonly toolNames?: ReadonlyMap<string, string>;
 }
 
 /** Return native pi tools exposed to RAF agents. */
@@ -130,6 +133,7 @@ export function bridgeableTools(
   options?: BridgeableToolsOptions,
 ): ToolInfo[] {
   const activeSet = new Set(active);
+  for (const name of options?.toolNames?.values() ?? []) activeSet.delete(name);
   const forSubagent = options?.forSubagent === true;
   return all.filter((tool) => {
     if (!activeSet.has(tool.name)) return false;
@@ -149,7 +153,7 @@ function toJsonObject(args: Readonly<Record<string, unknown>>): JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as JsonObject) : {};
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
@@ -346,6 +350,9 @@ export interface TurnInit {
   readonly tracker: RunTracker;
   readonly prompt: string;
   readonly nativeTools: readonly ToolInfo[];
+  readonly toolNames?: ReadonlyMap<string, string>;
+  readonly rafTools?: readonly RafToolName[];
+  readonly documentTools?: readonly ToolInfo[];
   readonly getSubagentTools?: () => readonly ToolInfo[];
   readonly history: readonly AgentMessage[];
   readonly images?: readonly ImageContent[];
@@ -364,6 +371,7 @@ export type StepOutcome =
 
 interface ActiveToolCall {
   readonly ctx: ExtensionToolContext;
+  readonly callId: string;
   usage: Usage | undefined;
   images?: ImageContent[];
 }
@@ -383,16 +391,20 @@ export class RafTurn {
   private readonly engine: RecursiveAgentFold;
   private readonly root: PrefetchedRootClient;
   private readonly tools = new Map<string, Tool>();
+  private readonly toolNames?: ReadonlyMap<string, string>;
+  private readonly registeredNames: ReadonlySet<string>;
+  private readonly deepStudy: boolean;
+  private readonly documentTools: readonly ToolInfo[];
   private readonly controller = new AbortController();
-  private readonly linked = new WeakSet<AbortSignal>();
+  private readonly linked = new Map<AbortSignal, () => void>();
   private readonly workspace: string;
   private readonly detachRateLimit: () => void;
   private prepared?: ChatMessage[];
   private lastPrepared?: readonly ChatMessage[];
   private awaiting = false;
   private pendingCallIds: readonly string[] = [];
+  private resultImages: ImageContent[] = [];
   private step = 0;
-  private readonly fallbackToolCalls: ActiveToolCall[] = [];
   private extraRootUsage: Usage[] = [];
   private lastAttemptUsage?: Usage;
   private readonly initialAttachments?: readonly ChatAttachment[];
@@ -407,6 +419,10 @@ export class RafTurn {
     resolveSubagentTools: () => readonly Tool[],
   ) {
     this.question = question;
+    this.toolNames = init.toolNames;
+    this.registeredNames = new Set(init.toolNames?.values());
+    this.documentTools = init.documentTools ?? [];
+    this.deepStudy = init.config.deepStudy && (init.rafTools?.includes('branch') ?? true);
     this.routes = init.routes;
     this.session = init.session;
     this.tracker = init.tracker;
@@ -488,8 +504,8 @@ export class RafTurn {
         init.tracker.addCost('llm_query', usage.cost.total);
         this.recordNestedUsage(usage);
       },
-      onStart: () => init.tracker.readerStarted(),
-      onEnd: () => init.tracker.readerEnded(),
+      onStart: () => init.tracker.readerStarted(this.currentActiveCall()?.callId),
+      onEnd: () => init.tracker.readerEnded(this.currentActiveCall()?.callId),
     });
 
     const contextWindow = root.model.contextWindow;
@@ -500,11 +516,13 @@ export class RafTurn {
       store,
       board: init.session.board,
       clearTransientOnRun: false,
-      ingest: { cwd: this.workspace, onIngest: (res) => this.keepIngested(res, false) },
+      ingest: { cwd: this.workspace, onIngest: (res, prefix) => this.keepIngested(res, prefix) },
       documentTools: RAF_DOC_TOOL_OPTIONS,
+      enable: Object.fromEntries(RAF_TOOL_NAMES.map((name) => [name, init.rafTools?.includes(name) ?? true])),
       maxDepth: init.config.depth,
       agent: {
         temperature: 0,
+        systemPromptAddendum: init.session.hostInstructions,
         maxObservationTokens: MAX_OBSERVATION_TOKENS,
         maxInvalidSteps: MAX_INVALID_STEPS,
         maxInvalidTotal: MAX_INVALID_TOTAL,
@@ -545,8 +563,11 @@ export class RafTurn {
     for (const [id, doc] of session.docs) {
       try {
         const isReport = id.startsWith(BRANCH_REPORT_ID_PREFIX);
-        const isTransient = isReport || id.startsWith('tool_');
-        store.add(doc.text, { id, title: doc.title, manifest: !isTransient, transient: isTransient });
+        const isTransient = !doc.absPath && (isReport || id.startsWith('tool_'));
+        store.add(doc.text, {
+          id, title: doc.title, manifest: !isTransient, transient: isTransient,
+          absPath: doc.absPath, mtimeMs: doc.mtimeMs, byteSize: doc.byteSize,
+        });
       } catch {
         session.docs.delete(id);
       }
@@ -573,7 +594,7 @@ export class RafTurn {
         let added = 0;
         for (const agentTool of callable) {
           if (added >= MAX_EXTRA_CALLABLE_TOOLS) break;
-          if (byName.has(agentTool.name) || RAF_NAME_SET.has(agentTool.name) || BLOCKED_BRIDGE_TOOLS.has(agentTool.name)) {
+          if (turnRef?.registeredNames.has(agentTool.name) || byName.has(agentTool.name) || RAF_NAME_SET.has(agentTool.name) || BLOCKED_BRIDGE_TOOLS.has(agentTool.name)) {
             continue;
           }
           byName.set(
@@ -594,7 +615,19 @@ export class RafTurn {
     };
     const turn = new RafTurn(init, store, question, rootTools, resolveSubagentTools);
     holder.turn = turn;
-    await turn.index(config, ctx.signal);
+    try {
+      await turn.index(config, ctx.signal);
+      ctx.signal?.throwIfAborted();
+      turn.initialize(init);
+      return turn;
+    } catch (error) {
+      turn.finish('aborted');
+      throw error;
+    }
+  }
+
+  private initialize(init: TurnInit): void {
+    const { session, store, question } = this;
     if (init.history.length > 0 && session.rootState === undefined) {
       const seeded = seedPriorTurns(init.history);
       if (seeded !== undefined) {
@@ -619,12 +652,11 @@ export class RafTurn {
       session.initialBoardRev = rev;
       if (rev > 0) session.initialBoardSnapshot = session.board.renderSettled();
     }
-    turn.begin(question, init.history);
-    return turn;
+    this.begin(question, init.history);
   }
 
   private currentActiveCall(): ActiveToolCall | undefined {
-    return activeCallStorage.getStore() ?? this.fallbackToolCalls[this.fallbackToolCalls.length - 1];
+    return activeCallStorage.getStore();
   }
 
   private currentToolCtx(): ExtensionToolContext | undefined {
@@ -639,25 +671,28 @@ export class RafTurn {
 
   private async index(config: RafConfig, signal: AbortSignal | undefined): Promise<void> {
     const session = this.session;
+    signal?.throwIfAborted();
+    this.refreshModifiedWorkspaceFiles();
     if (config.indexWorkspace && !session.workspaceIngested) {
-      session.workspaceIngested = true;
       try {
         const res = await this.store.addPath(this.workspace, {
           cwd: this.workspace,
           idPrefix: '',
           maxFiles: WORKSPACE_MAX_FILES,
-          maxWalkFileBytes: WORKSPACE_MAX_FILE_BYTES,
+          maxWalkFileBytes: MAX_SINGLE_FILE_BYTES,
           skipRichDocuments: true,
           ...(signal !== undefined ? { signal } : {}),
         });
-        this.keepIngested(res, false);
-        session.sources.add(this.workspace);
+        signal?.throwIfAborted();
+        this.keepIngested(res);
+        session.workspaceIngested = true;
       } catch {
         // An empty or unreadable workspace is not fatal.
       }
     }
     const existingSources = [...session.sources].filter((src) => src !== this.workspace);
     for (const src of existingSources) {
+      signal?.throwIfAborted();
       const loaded = this.store
         .list()
         .some((d) => d.absPath === src || (d.absPath !== undefined && d.absPath.startsWith(src.endsWith(sep) ? src : src + sep)));
@@ -665,9 +700,10 @@ export class RafTurn {
       try {
         const res = await this.store.addPath(src, {
           cwd: this.workspace,
+          idPrefix: session.sourcePrefixes.get(src),
           ...(signal !== undefined ? { signal } : {}),
         });
-        this.keepIngested(res, false);
+        this.keepIngested(res);
       } catch {
         // Skip sources deleted from disk before resume; preserved initialManifest keeps Zone 1 cache intact.
       }
@@ -679,8 +715,7 @@ export class RafTurn {
         ...(signal !== undefined ? { signal } : {}),
       });
       for (const res of results) {
-        this.keepIngested(res, false);
-        session.sources.add(res.resolvedPath);
+        this.keepIngested(res);
         session.board.record({
           agent: 'root',
           kind: 'tool',
@@ -692,9 +727,16 @@ export class RafTurn {
     }
   }
 
-  private keepIngested(res: IngestResult, persist: boolean): void {
+  private keepIngested(res: IngestResult, prefix?: string): void {
+    this.session.sources.add(res.resolvedPath);
+    if (prefix !== undefined) this.session.sourcePrefixes.set(res.resolvedPath, prefix);
     for (const file of res.files) {
-      this.session.docs.set(file.id, { title: file.title, text: file.content, persist });
+      const doc = this.store.has(file.id) ? this.store.get(file.id) : this.store.findByAbsPath(file.path);
+      if (doc === undefined) continue;
+      this.session.docs.set(doc.id, {
+        title: doc.title, text: file.content, persist: false,
+        absPath: doc.absPath, mtimeMs: doc.mtimeMs, byteSize: doc.byteSize,
+      });
     }
   }
 
@@ -708,9 +750,11 @@ export class RafTurn {
       ...(session.initialBoardRev !== undefined ? { initialBoardRev: session.initialBoardRev } : {}),
       ...(session.initialBoardSnapshot !== undefined ? { initialBoardSnapshot: session.initialBoardSnapshot } : {}),
       ...(this.initialAttachments !== undefined ? { initialAttachments: this.initialAttachments } : {}),
-      ...(session.hostInstructions !== undefined && session.hostInstructions !== ''
-        ? { systemPromptAddendum: session.hostInstructions }
-        : {}),
+      ...(this.deepStudy ? {
+        systemPromptAddendum: [session.hostInstructions,
+          'For a repository-wide study, use branch to assign separate scopes to specialists. Check their findings before you answer.',
+        ].filter(Boolean).join('\n\n'),
+      } : {}),
     };
     if (session.rootState !== undefined) {
       this.engine.begin(session.initialQuestion ?? question, {
@@ -725,12 +769,7 @@ export class RafTurn {
     session.pending = undefined;
     if (pending === undefined || session.rootState === undefined) return;
     const callIds = pending.callIds && pending.callIds.length > 0 ? pending.callIds : [pending.callId];
-    const results: FoundResult[] = [];
-    for (const cid of callIds) {
-      const r = findToolResult(history, cid);
-      if (r === undefined) return;
-      results.push(r);
-    }
+    if (!callIds.every((id) => history.some((msg) => msg.role === 'toolResult' && msg.toolCallId === id))) return;
     try {
       this.engine.restorePending({
         step: pending.step,
@@ -738,19 +777,14 @@ export class RafTurn {
         action: pending.action,
         ...(pending.actions !== undefined ? { actions: pending.actions } : {}),
       });
-      const texts = results.map((r) => r.text);
-      const firstErr = results.find((r) => r.isError)?.text;
-      this.engine.submit(
-        texts.length === 1 ? (texts[0] ?? '') : texts,
-        firstErr !== undefined ? { error: firstErr } : undefined,
-      );
+      this.submitObservations(history, callIds);
     } catch {
       // Drop any pending step that no longer matches the fold state.
     }
   }
 
   private onEvent(event: AgentEvent): void {
-    this.tracker.apply(event);
+    this.tracker.apply(event, Date.now(), this.currentActiveCall()?.callId);
     if (event.type === 'branch_report') this.captureReports();
   }
 
@@ -764,9 +798,10 @@ export class RafTurn {
   /** Abort engine work when pi aborts the run. */
   link(signal: AbortSignal | undefined): void {
     if (signal === undefined || this.linked.has(signal)) return;
-    this.linked.add(signal);
-    if (signal.aborted) this.controller.abort(signal.reason);
-    else signal.addEventListener('abort', () => this.controller.abort(signal.reason), { once: true });
+    const abort = () => this.controller.abort(signal.reason);
+    if (signal.aborted) return abort();
+    this.linked.set(signal, abort);
+    signal.addEventListener('abort', abort, { once: true });
   }
 
   get done(): boolean {
@@ -784,7 +819,7 @@ export class RafTurn {
   }
 
   /** Return true when ContextStore holds virtual or external documents. */
-  hasVirtualDocs(): boolean {
+  private hasVirtualDocs(): boolean {
     for (const doc of this.store.list()) {
       if (doc.id === 'session' || doc.id.startsWith(BRANCH_REPORT_ID_PREFIX) || doc.id.startsWith('tool_')) {
         return true;
@@ -794,12 +829,31 @@ export class RafTurn {
     return false;
   }
 
+  private nativeDocumentCall(name: string, args: JsonObject): JsonObject | undefined {
+    const native = this.documentTools.find((tool) => tool.name === name);
+    if (native === undefined) return undefined;
+    const docs = args.documents;
+    if (Array.isArray(docs) && docs.length > 1) return undefined;
+    const target = args.path ?? args.file_path ?? args.document ?? (Array.isArray(docs) ? docs[0] : undefined);
+    if (typeof target === 'string') {
+      if (documentExtFromPath(target) !== null) return undefined;
+      try {
+        const stat = statSync(resolve(this.workspace, target), { throwIfNoEntry: false });
+        if (!stat || (name === 'read' && !stat.isFile())) return undefined;
+      } catch {
+        return undefined;
+      }
+    } else if (name === 'read' || (args.glob === undefined && this.hasVirtualDocs())) {
+      return undefined;
+    }
+    const input = typeof target === 'string' ? { ...args, path: target } : args;
+    const fitted = fitArguments(input, { ...native.parameters, additionalProperties: false });
+    if (name === 'grep') fitted.ignoreCase ??= true;
+    return fitted;
+  }
+
   /** Replace the native request with the AgentFold context. */
   prepareRequest(messages: readonly AgentMessage[]): Message[] {
-    if (this.session.hostInstructions === undefined) {
-      const extracted = extractHostInstructions(messages);
-      if (extracted !== '') this.session.hostInstructions = extracted;
-    }
     if (this.pendingCallIds.length > 0) this.submitObservations(messages, this.pendingCallIds);
     const prepared = this.engine.prepareRootMessages();
     this.prepared = prepared;
@@ -808,10 +862,18 @@ export class RafTurn {
     this.session.lastRootModel = this.routes.root.model;
     this.awaiting = true;
     this.tracker.rootRequest();
-    return toPiMessages(prepared, this.routes.root.model);
+    const model = this.routes.root.model;
+    const request = toPiMessages(prepared, model);
+    const tail = request.at(-1);
+    if (this.resultImages.length && model.input.includes('image') && tail?.role === 'user') {
+      const content = typeof tail.content === 'string' ? [{ type: 'text' as const, text: tail.content }] : tail.content;
+      tail.content = [...content, ...this.resultImages];
+    }
+    return request;
   }
 
   private submitObservations(messages: readonly AgentMessage[], callIds: readonly string[]): void {
+    this.resultImages = [];
     const observations: string[] = new Array(callIds.length);
     const errors: string[] = [];
     for (let i = 0; i < callIds.length; i++) {
@@ -821,6 +883,7 @@ export class RafTurn {
         observations[i] = 'Error: tool result missing';
       } else {
         observations[i] = this.indexResult(found.toolName, found.args, found.text, found.isError);
+        this.resultImages.push(...found.images);
         if (found.isError) errors.push(found.text);
       }
     }
@@ -835,6 +898,7 @@ export class RafTurn {
       errors.length > 0 ? { error: errors.join('; ') } : undefined,
     );
     this.pendingCallIds = [];
+    this.session.pending = undefined;
   }
 
   private nextIndexedId(toolName: string): string {
@@ -851,12 +915,12 @@ export class RafTurn {
       this.refreshModifiedWorkspaceFiles();
     }
     if (isError) return text;
-    if (toolName === 'write' || toolName === 'edit') {
+    if (toolName === 'write' || toolName === 'edit' || toolName === 'read') {
       const target = args.path ?? args.file_path;
       if (typeof target === 'string' && target.trim() !== '') this.refreshFile(target);
       return text;
     }
-    if (RAF_NAME_SET.has(toolName)) return text;
+    if (RAF_NAME_SET.has(toolName) || this.registeredNames.has(toolName)) return text;
     if (text.length < INDEX_RESULT_MIN_CHARS) return text;
     const label = String(args.url ?? args.path ?? args.query ?? args.command ?? toolName);
     const id = this.nextIndexedId(toolName);
@@ -874,50 +938,36 @@ export class RafTurn {
     }
   }
 
-  refreshFile(target: string): void {
+  private refreshFile(target: string, knownId?: string): void {
+    const abs = resolve(this.workspace, target);
+    const id = knownId ?? this.store.findByAbsPath(abs)?.id;
+    const discard = () => {
+      if (id === undefined) return;
+      this.store.delete(id);
+      this.session.docs.delete(id);
+    };
     try {
-      const abs = isAbsolute(target) ? resolve(target) : resolve(this.workspace, target);
-      const st = statSync(abs, { throwIfNoEntry: false });
-      if (!st || !st.isFile()) return;
-      const existing = this.store.findByAbsPath(abs);
-      if (
-        existing !== undefined &&
-        existing.mtimeMs === st.mtimeMs &&
-        existing.byteSize === st.size &&
-        Math.abs(Date.now() - st.mtimeMs) >= MTIME_FRESHNESS_WINDOW_MS
-      ) {
-        return;
-      }
-      const rel = relative(this.workspace, abs);
-      const id =
-        existing?.id ?? sanitizeDocId(rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) ? rel : target);
+      const st = lstatSync(abs, { throwIfNoEntry: false });
+      if (!st?.isFile() || isSensitivePath(abs.split(sep).join('/'))) return discard();
+      const existing = id === undefined ? undefined : this.store.get(id);
+      if (existing?.mtimeMs === st.mtimeMs && existing.byteSize === st.size &&
+          (knownId !== undefined || Math.abs(Date.now() - st.mtimeMs) >= MTIME_FRESHNESS_WINDOW_MS)) return;
+      if (documentExtFromPath(abs) !== null || st.size > MAX_SINGLE_FILE_BYTES) return discard();
       const text = readFileSync(abs, 'utf8');
-      this.store.add(text, { id, title: target, absPath: abs, mtimeMs: st.mtimeMs, byteSize: st.size });
-      this.session.docs.set(id, { title: target, text, persist: false });
+      if (text.includes('\0')) return discard();
+      const rel = relative(this.workspace, abs);
+      const docId = id ?? sanitizeDocId(rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) ? rel : target);
+      const metadata = { title: existing?.title ?? target, absPath: abs, mtimeMs: st.mtimeMs, byteSize: st.size };
+      const doc = this.store.add(text, { id: docId, ...metadata });
+      this.session.docs.set(doc.id, { ...metadata, text, persist: false });
     } catch {
-      // Unreadable files wait for the next read call.
+      discard();
     }
   }
 
   private refreshModifiedWorkspaceFiles(): void {
     for (const doc of this.store.listManifest()) {
-      if (doc.absPath === undefined) continue;
-      try {
-        const st = statSync(doc.absPath, { throwIfNoEntry: false });
-        if (!st || !st.isFile()) continue;
-        if (doc.mtimeMs === st.mtimeMs && doc.byteSize === st.size) continue;
-        const text = readFileSync(doc.absPath, 'utf8');
-        this.store.add(text, {
-          id: doc.id,
-          title: doc.title,
-          absPath: doc.absPath,
-          mtimeMs: st.mtimeMs,
-          byteSize: st.size,
-        });
-        this.session.docs.set(doc.id, { title: doc.title, text, persist: false });
-      } catch {
-        // Ignore deleted or binary files modified during shell commands.
-      }
+      if (doc.absPath !== undefined) this.refreshFile(doc.absPath, doc.id);
     }
   }
 
@@ -972,9 +1022,10 @@ export class RafTurn {
         const callIds: string[] = new Array(actions.length);
         for (let i = 0; i < actions.length; i++) {
           const act = actions[i] ?? step.action;
-          const name = piToolName(act.name);
-          const schema = this.tools.get(act.name)?.parameters;
-          const args = fitArguments(toJsonObject(act.arguments), schema);
+          const fitted = fitArguments(toJsonObject(act.arguments), this.tools.get(act.name)?.parameters);
+          const native = this.nativeDocumentCall(act.name, fitted);
+          const name = native === undefined ? piToolName(act.name, this.toolNames) : act.name;
+          const args = native ?? fitted;
           const cid = newCallId();
           callIds[i] = cid;
           callBlocks[i] = { type: 'toolCall', id: cid, name, arguments: args };
@@ -1092,8 +1143,7 @@ export class RafTurn {
     const tool = this.tools.get(name);
     if (tool === undefined) throw new Error(`RAF tool ${name} is not available in this turn`);
     this.link(signal);
-    const frame: ActiveToolCall = { ctx, usage: undefined };
-    this.fallbackToolCalls.push(frame);
+    const frame: ActiveToolCall = { ctx, callId: toolCallId, usage: undefined };
     this.tracker.beginCall(toolCallId, name);
     let last = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1157,9 +1207,6 @@ export class RafTurn {
     } finally {
       unsubscribe();
       if (timer !== undefined) clearTimeout(timer);
-      this.tracker.endCall(toolCallId);
-      const idx = this.fallbackToolCalls.lastIndexOf(frame);
-      if (idx !== -1) this.fallbackToolCalls.splice(idx, 1);
     }
   }
 
@@ -1222,19 +1269,16 @@ export class RafTurn {
     if (this.finished) return;
     this.finished = true;
     this.detachRateLimit();
+    for (const [signal, abort] of this.linked) signal.removeEventListener('abort', abort);
+    this.linked.clear();
     const snapshot = this.engine.snapshot();
     if (snapshot !== undefined) this.session.rootState = snapshot;
-    if (status === 'done' || status === 'error') {
-      this.session.pending = undefined;
-    } else if (status === 'aborted') {
-      const hasProgress = (snapshot?.blocks.length ?? 0) > 0 || snapshot?.latest !== undefined;
-      if (!hasProgress) this.session.pending = undefined;
-    }
+    if (status !== 'aborted') this.session.pending = undefined;
     this.captureReports();
     this.root.clear();
     this.lastPrepared = undefined;
     if (!this.controller.signal.aborted) this.controller.abort(new Error(`RAF turn ${status}`));
-    this.tracker.endRun();
+    this.tracker.endRun(status);
   }
 
   private clearRootAttemptUsage(): void {
@@ -1255,6 +1299,7 @@ function thinkingBlocks(message: AssistantMessage, reasoning: string | undefined
 
 interface FoundResult {
   readonly toolName: string;
+  readonly images: readonly ImageContent[];
   readonly args: Readonly<Record<string, unknown>>;
   readonly text: string;
   readonly isError: boolean;
@@ -1273,6 +1318,7 @@ function findToolResult(messages: readonly AgentMessage[], callId: string): Foun
     if (message?.role !== 'toolResult' || message.toolCallId !== callId) continue;
     return {
       toolName: message.toolName,
+      images: message.content.filter((block) => block.type === 'image'),
       args,
       text: resultText(message.content, message.isError),
       isError: message.isError,

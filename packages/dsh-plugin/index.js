@@ -1855,13 +1855,9 @@ class SessionCommitBus extends EventEmitter {
         event.type === 'branch_report' ||
         (event.agent === 'root' && (event.type === 'fold' || event.type === 'answer'))
       ) {
-        void this.enqueueCommit(async () => {
-          if (turn?.engine) {
-            turn.sessionState.rootState = turn.engine.snapshot();
-          }
-          markSessionStateDirty(turn.sessionState);
-          await flushSessionState(turn.sessionState);
-        });
+        if (turn?.engine) turn.sessionState.rootState = turn.engine.snapshot();
+        markSessionStateDirty(turn.sessionState);
+        void flushSessionState(turn.sessionState);
       }
     }
   }
@@ -1991,14 +1987,18 @@ function markSessionStateDirty(state) {
 }
 
 async function flushSessionState(state) {
-  if (state === undefined || !state.dirty || typeof state.sessionId !== 'string' || state.sessionId === '') return;
-  state.dirty = false;
-  try {
-    await atomicWriteFile(sessionStatePath(state.sessionId), buildSessionSnapshotJson(state), 0o600);
-  } catch (error) {
-    state.dirty = true;
-    console.error('RAF: cannot persist session state', error);
-  }
+  if (state === undefined || typeof state.sessionId !== 'string' || state.sessionId === '') return;
+  // Serialize checkpoints and final writes on the same queue.
+  await state.commitBus.enqueueCommit(async () => {
+    if (!state.dirty) return;
+    state.dirty = false;
+    try {
+      await atomicWriteFile(sessionStatePath(state.sessionId), buildSessionSnapshotJson(state), 0o600);
+    } catch (error) {
+      state.dirty = true;
+      console.error('RAF: cannot persist session state', error);
+    }
+  });
 }
 
 function persistSessionState(state) {

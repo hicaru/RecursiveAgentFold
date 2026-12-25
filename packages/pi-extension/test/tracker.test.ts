@@ -86,6 +86,21 @@ describe('RunTracker', () => {
     expect(call?.startedAt).toBeGreaterThan(0);
   });
 
+  it('keeps concurrent branch and reader events with their own tool calls', () => {
+    const tracker = new RunTracker();
+    tracker.startRun();
+    tracker.beginCall('a', 'branch');
+    tracker.beginCall('b', 'llm_query');
+    tracker.readerStarted('a');
+    tracker.readerStarted('b');
+    for (const event of scenario()) tracker.apply(event, 1, 'a');
+    tracker.readerEnded('a');
+    tracker.endCall('a');
+    expect(tracker.callSnapshot('a')?.agents).toHaveLength(1);
+    expect(tracker.callSnapshot('a')?.queries).toHaveLength(1);
+    expect(tracker.callSnapshot('b')).toMatchObject({ agents: [], queries: [], readerDone: 0, readerActive: 1 });
+  });
+
   it('counts live reader chunk calls', () => {
     const tracker = new RunTracker();
     tracker.startRun();

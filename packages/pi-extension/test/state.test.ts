@@ -115,6 +115,9 @@ describe('state', () => {
 
   it('rejects unknown entry data', () => {
     expect(asPersistedState(undefined)).toBeUndefined();
+    for (const bad of [{ sources: {} }, { rootState: null }, { rootState: { blocks: [null] } }, { docs: { doc: null } }, { pending: {} }]) {
+      expect(asPersistedState({ version: 1, status: 'aborted', ...bad })).toBeUndefined();
+    }
     expect(asPersistedState({ version: 2, status: 'done' })).toBeUndefined();
     expect(asPersistedState({ version: 1, status: 'nonsense' })).toBeUndefined();
   });
@@ -139,6 +142,7 @@ describe('state', () => {
       {
         role: 'system',
         content: 'base',
+        timestamp: 1,
         sections: {
           project_context: '# AGENTS\nUse pnpm only.',
           skills: '<available_skills>- skill-a</available_skills>',

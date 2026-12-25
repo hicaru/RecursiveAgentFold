@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.2 — pi harness integration and terminal dashboard
+
+- Leave pi prompts, native tools, and the header alone when RAF is off. Use aliases for name collisions. Preserve native tool order when switching modes.
+- Start RAF with the current pi instructions. Pass them to specialists. Support queued follow-ups, image results, and first-step recovery after an abort.
+- Refresh changed and deleted files between turns. Restore explicit document prefixes. Validate saved state and scope cache markers to matching requests.
+- Track concurrent tool calls separately. Show live activity, backoff, model fallbacks, and run outcomes in a responsive terminal dashboard. Add a session switch to settings.
+- Serialize DSH checkpoint writes so a delayed write cannot replace the final run status.
+- Add an offline RPC integration test with pi's CLI. Compare native requests before and after a RAF run and after session resume.
+
 ## 0.1.1 — 2026-11-15 — Fix fatal host crash on RAF session start (introduced in 0.1.0)
 
 `session-713f288d-75b8-4e67-8359-2f57381428ea` (and two sibling sessions) died at turn 1:

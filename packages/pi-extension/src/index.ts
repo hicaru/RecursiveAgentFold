@@ -7,19 +7,13 @@
  * Branch specialists and the llm_query reader run inside the RAF tool call.
  */
 
-import { statSync } from 'node:fs';
-import { extname, isAbsolute, join, resolve } from 'node:path';
-import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
-import {
-  createGrepToolDefinition,
-  createReadToolDefinition,
-  getAgentDir,
-} from '@earendil-works/pi-coding-agent';
+import { join } from 'node:path';
+import type { ImageContent } from '@earendil-works/pi-ai';
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type Theme } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import type { TSchema } from 'typebox';
 import { ContextStore, normalizeBranchArguments, RecursiveAgentFold, type LLMClient, type Tool } from '@raf/engine/source';
 import { loadConfig, saveConfig, type RafConfig } from './config.js';
-import { fallbackExecute, normalizeGrepArgs, normalizeReadArgs } from './native-fallback.js';
 import { renderProtocolMarkdown } from './protocol-view.js';
 import { resolveRoutes, type Routes } from './routes.js';
 import { geminiSafeSchema } from './schema.js';
@@ -35,8 +29,8 @@ import {
   type TurnStatus,
 } from './state.js';
 import { cacheRate, oneLine, RunTracker } from './tracker.js';
-import { RAF_DOC_TOOL_OPTIONS, RAF_TOOL_NAMES, RafTurn, bridgeableTools, type RafToolName } from './turn.js';
-import { duration, percent, usd } from './ui/format.js';
+import { RAF_DOC_TOOL_OPTIONS, RAF_TOOL_NAMES, RafTurn, bridgeableTools, isPlainRecord } from './turn.js';
+import { duration, joinParts, percent, plural, usd } from './ui/format.js';
 import { RafWidget } from './ui/live.js';
 import { rafRenderCall, rafRenderResult } from './ui/renderers.js';
 import { openRafSettings } from './ui/settings.js';
@@ -45,35 +39,6 @@ const HOTKEY_TOGGLE = 'ctrl+shift+r';
 const HOTKEY_CONFIG = 'ctrl+shift+s';
 const CONFIG_FILE = 'raf.json';
 const WIDGET_LIVE = 'raf-live';
-
-const SHADOWED_NATIVE: ReadonlySet<string> = new Set(Object.freeze(['read', 'grep']));
-const OWNED_RAF_TOOLS: ReadonlySet<string> = new Set(RAF_TOOL_NAMES);
-const RICH_DOC_EXTENSIONS: ReadonlySet<string> = new Set(
-  Object.freeze(['.pdf', '.docx', '.doc', '.pptx', '.ppt', '.xlsx', '.xls', '.epub', '.odt', '.ods', '.odp', '.rtf']),
-);
-
-function isNativeReadableFile(rawPath: string | undefined, baseCwd: string): boolean {
-  if (rawPath === undefined || rawPath.trim() === '') return false;
-  const trimmed = rawPath.trim();
-  if (RICH_DOC_EXTENSIONS.has(extname(trimmed).toLowerCase())) return false;
-  try {
-    const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(baseCwd, trimmed);
-    return statSync(abs, { throwIfNoEntry: false })?.isFile() === true;
-  } catch {
-    return false;
-  }
-}
-
-function isExistingWorkspacePath(rawPath: string | undefined, baseCwd: string): boolean {
-  if (rawPath === undefined || rawPath.trim() === '') return false;
-  try {
-    const trimmed = rawPath.trim();
-    const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(baseCwd, trimmed);
-    return statSync(abs, { throwIfNoEntry: false }) !== undefined;
-  } catch {
-    return false;
-  }
-}
 
 /** Persisted run summary (custom entry data for `/tree` and reload). */
 interface RunEntryData {
@@ -129,7 +94,9 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
   let config: RafConfig = loadConfig(configPath);
   let enabled = false;
   let session = new SessionState();
-  const tracker = new RunTracker();
+  let tracker = new RunTracker();
+  const toolNames = new Map<string, string>();
+  let pendingStart: { readonly prompt: string; readonly images?: readonly ImageContent[]; readonly systemPromptOptions?: unknown } | undefined;
   let turn: RafTurn | undefined;
   let routes: Routes | undefined;
   let lastUi: ExtensionContext | undefined;
@@ -139,6 +106,7 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
     let stateData: unknown;
     let mode: boolean | undefined;
     for (const entry of ctx.sessionManager.getBranch()) {
+      if (mode === false && entry.type === 'message' && entry.message.role === 'user') stateData = undefined;
       if (entry.type !== 'custom') continue;
       if (entry.customType === ENTRY_STATE) stateData = entry.data;
       else if (entry.customType === ENTRY_MODE) {
@@ -146,128 +114,30 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
         if (typeof value === 'boolean') mode = value;
       }
     }
+    pendingStart = undefined;
+    turn?.finish('aborted');
+    turn = undefined;
+    tracker = new RunTracker();
     session = new SessionState();
-    session.restore(asPersistedState(stateData));
     enabled = mode ?? config.enabledByDefault;
+    session.restore(asPersistedState(stateData));
   }
 
-  function registerRafTools(cwd: string): void {
+  function registerRafTools(): void {
+    const existing = new Set(pi.getAllTools().map((tool) => tool.name));
     const byName = getEngineTools();
-    const nativeRead = createReadToolDefinition(cwd);
-    const nativeGrep = createGrepToolDefinition(cwd);
-    type ReadCallArgs = Parameters<NonNullable<typeof nativeRead.renderCall>>[0];
-    type ReadCallCtx = Parameters<NonNullable<typeof nativeRead.renderCall>>[2];
-    type ReadResultArg = Parameters<NonNullable<typeof nativeRead.renderResult>>[0];
-    type GrepCallArgs = Parameters<NonNullable<typeof nativeGrep.renderCall>>[0];
-    type GrepCallCtx = Parameters<NonNullable<typeof nativeGrep.renderCall>>[2];
-    type GrepResultArg = Parameters<NonNullable<typeof nativeGrep.renderResult>>[0];
-
     for (const name of RAF_TOOL_NAMES) {
       const engineTool = byName.get(name);
       if (engineTool === undefined) continue;
-      if (name === 'read') {
-        pi.registerTool({
-          name,
-          label: nativeRead.label,
-          description: engineTool.description,
-          promptSnippet: nativeRead.promptSnippet ?? oneLine(`${name}: ${engineTool.description}`, 110),
-          ...(nativeRead.promptGuidelines !== undefined ? { promptGuidelines: nativeRead.promptGuidelines } : {}),
-          parameters: geminiSafeSchema(engineTool.parameters) as unknown as TSchema,
-          prepareArguments: (raw: unknown) => normalizeReadArgs(raw),
-          ...(nativeRead.renderCall !== undefined
-            ? {
-                renderCall: (args, theme, context) => {
-                  const norm = normalizeReadArgs(args) as unknown as ReadCallArgs;
-                  const normCtx = { ...context, args: norm } as unknown as ReadCallCtx;
-                  return nativeRead.renderCall?.(norm, theme, normCtx) ?? new Text('', 0, 0);
-                },
-              }
-            : {}),
-          ...(nativeRead.renderResult !== undefined
-            ? {
-                renderResult: (result, renderOpts, theme, context) => {
-                  const norm = normalizeReadArgs(context.args) as unknown as ReadCallArgs;
-                  const normCtx = { ...context, args: norm } as unknown as ReadCallCtx;
-                  return nativeRead.renderResult?.(result as unknown as ReadResultArg, renderOpts, theme, normCtx) ?? new Text('', 0, 0);
-                },
-              }
-            : {}),
-          async execute(toolCallId, params, signal, onUpdate, ctx) {
-            const current = turn;
-            const record = normalizeReadArgs(params ?? {});
-            const rawTarget = typeof record.path === 'string' ? record.path : undefined;
-            const activeCwd = ctx.cwd ?? cwd;
-            if (current === undefined || current.done || isNativeReadableFile(rawTarget, activeCwd)) {
-              const result = await fallbackExecute('read', toolCallId, record, signal, ctx, HOTKEY_TOGGLE);
-              if (current !== undefined && !current.done && rawTarget !== undefined) {
-                current.refreshFile(rawTarget);
-              }
-              return result;
-            }
-            return current.executeTool('read', record, toolCallId, signal, onUpdate, ctx);
-          },
-        });
-        continue;
-      }
-      if (name === 'grep') {
-        pi.registerTool({
-          name,
-          label: nativeGrep.label,
-          description: engineTool.description,
-          promptSnippet: nativeGrep.promptSnippet ?? oneLine(`${name}: ${engineTool.description}`, 110),
-          ...(nativeGrep.promptGuidelines !== undefined ? { promptGuidelines: nativeGrep.promptGuidelines } : {}),
-          parameters: geminiSafeSchema(engineTool.parameters) as unknown as TSchema,
-          prepareArguments: (raw: unknown) => normalizeGrepArgs(raw),
-          ...(nativeGrep.renderCall !== undefined
-            ? {
-                renderCall: (args, theme, context) => {
-                  const norm = normalizeGrepArgs(args) as unknown as GrepCallArgs;
-                  const normCtx = { ...context, args: norm } as unknown as GrepCallCtx;
-                  return nativeGrep.renderCall?.(norm, theme, normCtx) ?? new Text('', 0, 0);
-                },
-              }
-            : {}),
-          ...(nativeGrep.renderResult !== undefined
-            ? {
-                renderResult: (result, renderOpts, theme, context) => {
-                  const norm = normalizeGrepArgs(context.args) as unknown as GrepCallArgs;
-                  const normCtx = { ...context, args: norm } as unknown as GrepCallCtx;
-                  return nativeGrep.renderResult?.(result as unknown as GrepResultArg, renderOpts, theme, normCtx) ?? new Text('', 0, 0);
-                },
-              }
-            : {}),
-          async execute(toolCallId, params, signal, onUpdate, ctx) {
-            const current = turn;
-            const record = normalizeGrepArgs(params ?? {});
-            const activeCwd = ctx.cwd ?? cwd;
-            const rawPath = typeof record.path === 'string' ? record.path : undefined;
-            const multiDocs = Array.isArray(record.documents) && record.documents.length > 1;
-            const needsVirtualStore =
-              current !== undefined &&
-              !current.done &&
-              (multiDocs ||
-                (rawPath !== undefined && !isExistingWorkspacePath(rawPath, activeCwd)) ||
-                (rawPath === undefined && record.glob === undefined && current.hasVirtualDocs()));
-            if (needsVirtualStore && current !== undefined) {
-              return current.executeTool('grep', record, toolCallId, signal, onUpdate, ctx);
-            }
-            try {
-              return await fallbackExecute('grep', toolCallId, record, signal, ctx, HOTKEY_TOGGLE);
-            } catch (error) {
-              if (current !== undefined && !current.done) {
-                return current.executeTool('grep', record, toolCallId, signal, onUpdate, ctx);
-              }
-              throw error;
-            }
-          },
-        });
-        continue;
-      }
+      let registered: string = name;
+      while (existing.has(registered)) registered = `raf_${registered}`;
+      toolNames.set(name, registered);
       pi.registerTool({
-        name,
+        name: registered,
+        defaultActive: false,
+        prepareLoadout: () => ({ hiddenDeclarations: [registered] }),
         label: name,
         description: engineTool.description,
-        promptSnippet: oneLine(`${name}: ${engineTool.description}`, 110),
         parameters: geminiSafeSchema(engineTool.parameters) as unknown as TSchema,
         ...(name === 'branch'
           ? {
@@ -279,49 +149,38 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
         renderResult: rafRenderResult,
         async execute(toolCallId, params, signal, onUpdate, ctx) {
           const current = turn;
-          const record = (params ?? {}) as Record<string, unknown>;
-          if (current !== undefined && !current.done) {
-            return current.executeTool(name as RafToolName, record, toolCallId, signal, onUpdate, ctx);
-          }
-          return fallbackExecute(name, toolCallId, record, signal, ctx, HOTKEY_TOGGLE);
+          if (!enabled || current === undefined || current.done) throw new Error(`${name} needs an active RAF turn`);
+          return current.executeTool(name, isPlainRecord(params) ? params : {}, toolCallId, signal, onUpdate, ctx);
         },
       });
     }
+  }
+
+  function syncTools(): void {
+    if (enabled && toolNames.size === 0) registerRafTools();
+    if (toolNames.size === 0) return;
     const active = new Set(pi.getActiveTools());
-    for (const name of RAF_TOOL_NAMES) active.add(name);
+    for (const name of toolNames.values()) {
+      if (enabled) active.add(name);
+      else active.delete(name);
+    }
     pi.setActiveTools([...active]);
   }
 
-  /** Restore pi's native `read` and `grep` definitions and deactivate RAF-only tools. */
-  function restoreNativeTools(cwd: string): void {
-    pi.registerTool(createReadToolDefinition(cwd));
-    pi.registerTool(createGrepToolDefinition(cwd));
-    pi.setActiveTools(pi.getActiveTools().filter((name) => !OWNED_RAF_TOOLS.has(name) || SHADOWED_NATIVE.has(name)));
-  }
-
-  function syncTools(cwd: string): void {
-    if (enabled) registerRafTools(cwd);
-    else restoreNativeTools(cwd);
-  }
-
   function refreshChrome(ctx: ExtensionContext): void {
+    routes = resolveRoutes(ctx, config);
+    if (!enabled || routes === undefined || ctx.mode !== 'tui') return detachLiveWidget();
     lastUi = ctx;
-    routes = resolveRoutes(ctx, config) ?? routes;
-    if (ctx.mode !== 'tui') return;
-    ctx.ui.setHeader(undefined);
-    if (enabled && routes !== undefined) {
-      ctx.ui.setWidget(
-        WIDGET_LIVE,
-        (tui, theme) => new RafWidget(tracker, () => routes, tui, theme),
-        { placement: 'aboveEditor' },
-      );
-    } else {
-      ctx.ui.setWidget(WIDGET_LIVE, undefined);
-    }
+    ctx.ui.setWidget(
+      WIDGET_LIVE,
+      (tui, theme) => new RafWidget(tracker, () => routes, tui, theme),
+      { placement: 'aboveEditor' },
+    );
   }
 
   function detachLiveWidget(): void {
     lastUi?.ui.setWidget(WIDGET_LIVE, undefined);
+    lastUi = undefined;
   }
 
   function setEnabled(next: boolean, ctx: ExtensionContext): void {
@@ -329,14 +188,21 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
       ctx.ui.notify(`RAF is already ${next ? 'on' : 'off'}`, 'info');
       return;
     }
+    if (!next && (turn !== undefined || pendingStart !== undefined)) {
+      ctx.abort();
+      saveInterruptedTurn();
+    }
+    if (next && session.rootState !== undefined) {
+      // Rebuild from pi when the user continued the conversation without RAF.
+      const branch = ctx.sessionManager.getBranch();
+      const lastMode = branch.findLastIndex((entry) => entry.type === 'custom' && entry.customType === ENTRY_MODE);
+      if (branch.some((entry, i) => i > lastMode && entry.type === 'message' && entry.message.role === 'user')) {
+        session = new SessionState();
+      }
+    }
     enabled = next;
     pi.appendEntry(ENTRY_MODE, { enabled: next });
-    if (!next && turn !== undefined && !turn.done) {
-      turn.finish('aborted');
-      pi.appendEntry(ENTRY_STATE, session.snapshot('aborted'));
-      turn = undefined;
-    }
-    syncTools(ctx.cwd);
+    syncTools();
     refreshChrome(ctx);
     ctx.ui.notify(next ? `RAF on — root ${routes?.root.spec ?? '(model set by /model)'}` : 'RAF off — standard pi agent', 'info');
   }
@@ -379,72 +245,84 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
     turn = undefined;
   }
 
-  pi.on('session_start', async (_event, ctx) => {
+  function loadBranch(_event: unknown, ctx: ExtensionContext): void {
     restoreFromBranch(ctx);
-    syncTools(ctx.cwd);
+    syncTools();
     refreshChrome(ctx);
-  });
+  }
 
-  pi.on('session_tree', async (_event, ctx) => {
-    restoreFromBranch(ctx);
-    syncTools(ctx.cwd);
-    refreshChrome(ctx);
-  });
-
-  pi.on('session_before_switch', async () => {
+  function saveInterruptedTurn(): void {
+    pendingStart = undefined;
     if (turn !== undefined) finalizeTurn('aborted', undefined, turn.startedAt);
-  });
+  }
 
-  pi.on('session_before_fork', async () => {
-    if (turn !== undefined) finalizeTurn('aborted', undefined, turn.startedAt);
-  });
+  pi.on('session_start', loadBranch);
+  pi.on('session_tree', loadBranch);
+  pi.on('session_before_switch', saveInterruptedTurn);
+  pi.on('session_before_fork', saveInterruptedTurn);
 
-  pi.on('session_shutdown', async () => {
-    if (turn !== undefined && !turn.done) turn.finish('aborted');
-    turn = undefined;
+  pi.on('session_shutdown', () => {
+    saveInterruptedTurn();
     detachLiveWidget();
   });
 
   pi.on('model_select', async (_event, ctx) => refreshChrome(ctx));
   pi.on('thinking_level_select', async (_event, ctx) => refreshChrome(ctx));
 
-  pi.on('before_agent_start', async (event, ctx) => {
-    if (!enabled) return;
-    routes = resolveRoutes(ctx, config) ?? routes;
-    if (routes === undefined) return;
-    if (turn !== undefined && !turn.done) return;
-    if (event.messageType !== 'user') return;
-    const prompt = event.prompt;
-    if (prompt.trim() === '') return;
-    const projected = ctx.sessionManager.buildSessionProjection().messages;
-    let end = projected.length;
-    const tail = projected[end - 1];
-    if (tail?.role === 'user' && messageText(tail).trim() === prompt.trim()) end -= 1;
-    const history = projected.slice(0, end);
-    const instr = extractHostInstructions(history, event.systemPromptOptions);
-    if (instr !== '') session.hostInstructions = instr;
-    try {
-      turn = await RafTurn.create({
-        ctx,
-        config,
-        routes,
-        session,
-        tracker,
-        prompt,
-        nativeTools: bridgeableTools(pi.getAllTools(), pi.getActiveTools()),
-        getSubagentTools: () => bridgeableTools(pi.getAllTools(), pi.getActiveTools(), { forSubagent: true }),
-        history,
-        ...(event.images !== undefined && event.images.length > 0 ? { images: event.images } : {}),
-      });
-      refreshChrome(ctx);
-    } catch (error) {
-      ctx.ui.notify(`RAF cannot start: ${error instanceof Error ? error.message : String(error)}`, 'error');
-    }
+  pi.on('before_agent_start', (event) => {
+    if (!enabled || turn !== undefined || event.messageType !== 'user') return;
+    if (!event.prompt.trim() && !event.images?.length) return;
+    pendingStart = {
+      prompt: event.prompt,
+      images: event.images,
+      systemPromptOptions: event.systemPromptOptions,
+    };
   });
 
   pi.on('context_with_system', async (event, ctx) => {
+    if (!enabled) return;
+    const start = pendingStart;
+    if (turn === undefined && start !== undefined) {
+      routes = resolveRoutes(ctx, config);
+      if (routes === undefined) return;
+      const available = new Set(pi.getActiveTools());
+      const documentTools = pi.getAllTools().filter((tool) =>
+        (tool.name === 'read' || tool.name === 'grep') && available.has(tool.name) && tool.sourceInfo.source === 'builtin',
+      );
+      const rafTools = RAF_TOOL_NAMES.filter((name) => available.has(toolNames.get(name) ?? name) || documentTools.some((tool) => tool.name === name));
+      const native = (forSubagent = false) => bridgeableTools(pi.getAllTools(), pi.getActiveTools(), { forSubagent, toolNames });
+      session.hostInstructions = extractHostInstructions(event.messages, start.systemPromptOptions);
+      const history = ctx.sessionManager.buildSessionProjection().messages;
+      const tail = history.at(-1);
+      const includesPrompt = tail?.role === 'user' && (start.images?.length || messageText(tail).trim() === start.prompt.trim());
+      try {
+        const created = await RafTurn.create({
+          ctx, config, routes, session, tracker,
+          prompt: start.prompt,
+          images: start.images,
+          nativeTools: native(),
+          getSubagentTools: () => native(true),
+          toolNames,
+          documentTools,
+          rafTools,
+          history: includesPrompt ? history.slice(0, -1) : history,
+        });
+        if (!enabled || pendingStart !== start || ctx.signal?.aborted) {
+          created.finish('aborted');
+          return;
+        }
+        turn = created;
+        refreshChrome(ctx);
+      } catch (error) {
+        if (enabled && pendingStart === start && !ctx.signal?.aborted) {
+          ctx.ui.notify(`RAF cannot start: ${error instanceof Error ? error.message : String(error)}`, 'error');
+        }
+      } finally {
+        if (pendingStart === start) pendingStart = undefined;
+      }
+    }
     const current = turn;
-    if (!enabled || current === undefined || current.done) return;
+    if (current === undefined || current.done) return;
     current.link(ctx.signal);
     try {
       return { messages: current.prepareRequest(event.messages) };
@@ -456,12 +334,20 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
   });
 
   pi.on('message_end', async (event, ctx) => {
-    if (event.message.role !== 'assistant') return;
+    if (!enabled) return;
     const current = turn;
+    // Pi delivers queued follow-ups without another before_agent_start event.
+    if (event.message.role === 'user' && current === undefined && pendingStart === undefined) {
+      const content = event.message.content;
+      const images = typeof content === 'string' ? [] : content.filter((block) => block.type === 'image');
+      pendingStart = { prompt: messageText(event.message), images };
+      return;
+    }
+    if (event.message.role !== 'assistant') return;
     if (current === undefined || current.done) return;
     try {
       const outcome = await current.acceptResponse(event.message, ctx.signal);
-      if (outcome === undefined) return;
+      if (outcome === undefined || !enabled || current !== turn || current.done) return;
       if (outcome.kind === 'final') {
         if (outcome.status === 'error' && current.error !== undefined) {
           ctx.ui.notify(`RAF step failed: ${current.error}`, 'error');
@@ -470,6 +356,7 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
       }
       return { message: outcome.replacement };
     } catch (error) {
+      if (!enabled || current !== turn || current.done) return;
       const msg = error instanceof Error ? error.message : String(error);
       ctx.ui.notify(`RAF step failed: ${msg}`, 'error');
       finalizeTurn('error', undefined, current.startedAt);
@@ -484,6 +371,7 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
   });
 
   pi.on('agent_settled', async (event, ctx) => {
+    pendingStart = undefined;
     const current = turn;
     if (current === undefined || current.done) return;
     const detail = current.error;
@@ -500,9 +388,9 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
 
   pi.on('session_before_compact', async (event) => {
     if (!enabled) return;
+    if (turn !== undefined && !turn.done) return { cancel: true };
     const prep = 'preparation' in event ? event.preparation : undefined;
     if (prep === undefined || typeof prep.firstKeptEntryId !== 'string' || prep.firstKeptEntryId === '') {
-      if (turn !== undefined && !turn.done) return { cancel: true };
       return;
     }
     const summary = buildCompactionSummary(session);
@@ -518,7 +406,7 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
 
   pi.registerMarkdownTransformer(
     (markdown, { isStreaming }) => {
-      if (!isStreaming || turn === undefined || turn.done) return markdown;
+      if (!enabled || !isStreaming || turn === undefined || turn.done) return markdown;
       return renderProtocolMarkdown(markdown);
     },
     { messageTypes: ['assistant'] },
@@ -535,17 +423,29 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
 
   pi.registerEntryRenderer(ENTRY_RUN, (entry, { expanded }, theme: Theme) => {
     const data = entry.data as RunEntryData | undefined;
-    if (data === undefined) return new Text('', 0, 0);
-    const icon = data.status === 'done' ? theme.fg('success', '✓') : data.status === 'aborted' ? theme.fg('warning', '⏹') : theme.fg('error', '✗');
-    const head =
-      `${icon} ${theme.bold('RAF run')} ${theme.fg('muted', data.status)} · ` +
-      `${data.steps} steps · ${data.folds} folds${data.deepFolds > 0 ? ` (${data.deepFolds} deep)` : ''} · ` +
-      `${data.agents} agents · ${data.queries} queries · ` +
-      `cache r ${percent(data.cacheRoot ?? undefined)} / br ${percent(data.cacheBranch ?? undefined)} / q ${percent(data.cacheReader ?? undefined)} · ` +
-      `${usd(data.costUsd)} · ${duration(data.seconds * 1000)}`;
-    const lines = [head];
-    if (data.error !== undefined && data.error !== '') lines.push(theme.fg('error', oneLine(data.error, 400)));
-    else if (expanded && data.answer !== '') lines.push(theme.fg('dim', oneLine(data.answer, 400)));
+    if (data?.version !== 1 || typeof data.costUsd !== 'number') return new Text('', 0, 0);
+    const status = data.status === 'done' ? theme.fg('success', '✓ Done')
+      : data.status === 'aborted' ? theme.fg('warning', 'Stopped') : theme.fg('error', '✗ Failed');
+    const summary = joinParts([
+      plural(data.steps, 'step'), plural(data.folds, 'fold'),
+      data.agents > 1 && plural(data.agents - 1, 'specialist'),
+      data.queryChunks > 0 && plural(data.queryChunks, 'chunk'),
+      duration(data.seconds * 1000), usd(data.costUsd),
+    ]);
+    const lines = [`${theme.bold('◢◤ RAF')}  ${status}  ${theme.fg('muted', summary)}`];
+    if (expanded) {
+      const details = joinParts([
+        data.deepFolds > 0 && plural(data.deepFolds, 'deep fold'),
+        data.formatErrors > 0 && plural(data.formatErrors, 'format error'),
+        data.queries > 0 && plural(data.queries, 'query', 'queries'),
+        data.cacheRoot !== null && `root cache ${percent(data.cacheRoot)}`,
+        data.cacheBranch !== null && `branch cache ${percent(data.cacheBranch)}`,
+        data.cacheReader !== null && `reader cache ${percent(data.cacheReader)}`,
+      ]);
+      if (details) lines.push(theme.fg('muted', details));
+    }
+    if (data.error) lines.push(theme.fg('error', oneLine(data.error, 400)));
+    else if (expanded && data.answer) lines.push(theme.fg('dim', oneLine(data.answer, 400)));
     return new Text(lines.join('\n'), 0, 0);
   });
 
@@ -554,6 +454,11 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
     const saved = saveConfig(configPath, next);
     if (!saved.ok) ctx.ui.notify(`RAF config not saved: ${saved.error}`, 'warning');
     refreshChrome(ctx);
+  }
+
+  function showSettings(ctx: ExtensionContext): Promise<void> {
+    routes = resolveRoutes(ctx, config);
+    return openRafSettings(ctx, config, routes, (next) => applyConfig(next, ctx), enabled, (next) => setEnabled(next, ctx));
   }
 
   pi.registerCommand('raf', {
@@ -573,14 +478,13 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
         const run = tracker.sessionTotals();
         const total = run.roles.root.costUsd + run.roles.branch.costUsd + run.roles.llm_query.costUsd;
         ctx.ui.notify(
-          `RAF ${enabled ? 'on' : 'off'} · root ${routes?.root.spec ?? '?'} · subagent ${routes?.branch.spec ?? '?'} · llm ${routes?.reader.spec ?? '?'} · ` +
+          `RAF ${enabled ? 'on' : 'off'} · root ${routes?.root.spec ?? '?'} · branch ${routes?.branch.spec ?? '?'} · reader ${routes?.reader.spec ?? '?'} · ` +
             `steps ${run.steps} · folds ${run.folds} · cache ${percent(cacheRate([run.roles.root]))} · ${usd(total)}`,
           'info',
         );
         return;
       }
-      routes = resolveRoutes(ctx, config) ?? routes;
-      await openRafSettings(ctx, config, routes, (next) => applyConfig(next, ctx));
+      await showSettings(ctx);
     },
   });
 
@@ -591,9 +495,6 @@ export default function rafExtension(pi: ExtensionAPI, options?: RafExtensionOpt
 
   pi.registerShortcut(HOTKEY_CONFIG, {
     description: 'RAF settings',
-    handler: async (ctx) => {
-      routes = resolveRoutes(ctx, config) ?? routes;
-      await openRafSettings(ctx, config, routes, (next) => applyConfig(next, ctx));
-    },
+    handler: showSettings,
   });
 }
