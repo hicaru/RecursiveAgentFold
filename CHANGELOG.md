@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5 — Lower pi prompt costs after indexing
+
+- Group long lists of new or changed files by directory in pi. Keep small lists and file access unchanged.
+- Tell agents to reuse verified facts and limit repeated reads. Local tool results use input tokens.
+- Show the root cache hit rate next to the combined rate when workers also use tokens.
+
 ## 0.1.4 — Default activation and persistent pi status
 
 - Enable RAF by default for new sessions. Keep explicit settings and session choices.

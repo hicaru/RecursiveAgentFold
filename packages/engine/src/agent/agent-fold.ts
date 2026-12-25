@@ -1,4 +1,4 @@
-import type { ContextStore } from '../context/store.js';
+import type { ContextStore, StoredDocument } from '../context/store.js';
 import type { ResearchBoard } from '../context/board.js';
 import {
   FoldState,
@@ -54,6 +54,8 @@ export interface AgentFoldConfig {
   readonly systemPromptAddendum?: string;
   readonly initialAttachments?: readonly ChatAttachment[];
   readonly maxManifestTokens?: number;
+  /** Group large lists of new or changed documents by prefix. Off unless positive. */
+  readonly maxManifestDeltaTokens?: number;
   readonly maxGranularBlocks?: number;
   readonly temperature?: number;
   readonly signal?: AbortSignal;
@@ -230,10 +232,9 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-function renderBoundedManifest(store: ContextStore, maxTokens: number, estimator: TokenEstimator): string {
-  const docs = store.listManifest();
+function renderBoundedManifest(docs: readonly StoredDocument[], maxTokens: number, estimator: TokenEstimator): string {
   if (docs.length === 0) return '(no documents loaded)';
-  const rootDocs: typeof docs = [];
+  const rootDocs: StoredDocument[] = [];
   const groups = new Map<string, { count: number; tokens: number }>();
   for (let i = 0; i < docs.length; i++) {
     const d = docs[i];
@@ -335,7 +336,7 @@ export class AgentFoldAgent {
     const maxManifestTokens = cfg.maxManifestTokens ?? 8_000;
     this.initialManifest =
       cfg.initialManifest === undefined && maxManifestTokens > 0 && this.estimator.count(rawManifest) > maxManifestTokens
-        ? renderBoundedManifest(cfg.store, maxManifestTokens, this.estimator)
+        ? renderBoundedManifest(cfg.store.listManifest(), maxManifestTokens, this.estimator)
         : rawManifest;
     const suppliedDocIds = cfg.initialDocIds === undefined ? undefined : new Set(cfg.initialDocIds);
     const docRevs = new Map<string, number>();
@@ -489,8 +490,8 @@ export class AgentFoldAgent {
    * - Zone 0 (system, cached): instructions + tool schemas
    * - Zone 1 (user seg 0, cached): frozen manifest + initial board + task + Previous Steps header
    * - Zone 2 (user seg 1, cached): append-only compressed fold blocks
-   * - Zone 3a (user seg 2, cached): semi-static turn/session deltas (follow-up, added/updated docs, board delta, reports)
-   * - Zone 3b (user seg 3, uncached): volatile latest step + current step reminder + repair tail
+   * - Zone 3a (optional cache marker): follow-up. A new fold changes the prefix before it.
+   * - Zone 3b (uncached): document and board changes, reports, latest step, reminder, repair tail.
    */
   buildMessages(question: string, state: FoldState, extraUserTail?: string): ChatMessage[] {
     const blocks = state.blocks;
@@ -529,18 +530,17 @@ export class AgentFoldAgent {
       : '';
 
     const zone3bParts: string[] = [];
-    const allDocs = this.cfg.store.listManifest();
-    const changedDocIds: string[] = [];
-    for (let i = 0; i < allDocs.length; i++) {
-      const doc = allDocs[i];
-      if (!doc) continue;
+    const changed = this.cfg.store.listManifest().filter((doc) => {
       const initialRev = this.initialManifestDocRevs.get(doc.id);
-      if (initialRev === undefined || doc.rev > initialRev) {
-        changedDocIds.push(doc.id);
-      }
-    }
-    if (changedDocIds.length > 0) {
-      zone3bParts.push(`\n\n### Newly Added Documents\n${this.cfg.store.manifestFor(changedDocIds)}`);
+      return initialRev === undefined || doc.rev > initialRev;
+    });
+    if (changed.length > 0) {
+      const limit = this.cfg.maxManifestDeltaTokens ?? 0;
+      const raw = this.cfg.store.manifestFor(changed.map((doc) => doc.id));
+      const deltaManifest = limit > 0 && this.estimator.count(raw) > limit
+        ? renderBoundedManifest(changed, limit, this.estimator)
+        : raw;
+      zone3bParts.push(`\n\n### Newly Added Documents\n${deltaManifest}`);
     }
     const delta = this.cfg.board?.renderSince(this.initialBoardRev, this.cfg.scope);
     if (delta) {

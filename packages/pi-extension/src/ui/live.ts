@@ -120,8 +120,12 @@ export class RafWidget {
       : tracker.status === 'aborted' ? theme.fg('warning', 'Stopped')
       : tracker.status === 'done' ? theme.fg('success', '✓ Done') : '';
     const heading = [title, mode, status].filter(Boolean).join('  ');
-    const hit = percent(cacheRate(Object.values(tracker.sessionTotals().roles)));
+    const roles = tracker.sessionTotals().roles;
+    const hit = percent(cacheRate(Object.values(roles)));
     const details = [theme.fg('muted', `cache hit ${hit}`)];
+    if (this.enabled && roles.root.promptTokens > 0 && (roles.branch.promptTokens > 0 || roles.llm_query.promptTokens > 0)) {
+      details.push(theme.fg('muted', `root ${percent(cacheRate([roles.root]))}`));
+    }
     const showRoutes = this.enabled && !tracker.active && routes !== undefined;
     if (!showRoutes) details.push(routeLabel(theme, 'branch', routes?.branch));
     const lines = [heading];

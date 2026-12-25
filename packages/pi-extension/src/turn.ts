@@ -524,6 +524,7 @@ export class RafTurn {
         temperature: 0,
         systemPromptAddendum: init.session.hostInstructions,
         maxObservationTokens: MAX_OBSERVATION_TOKENS,
+        maxManifestDeltaTokens: 1024,
         maxInvalidSteps: MAX_INVALID_STEPS,
         maxInvalidTotal: MAX_INVALID_TOTAL,
         maxReasoningTokens: MAX_REASONING_TOKENS,

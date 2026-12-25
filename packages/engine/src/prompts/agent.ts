@@ -44,7 +44,7 @@ Protocol rules:
 {{TOOL_GUIDANCE}}
 
 # Operating Principles
-1. **Locate before reading**: Inspect sample lines first. Use 0-token tools (search, grep, outline, tally) to find line numbers or count literal patterns before calling read or llm_query. Never read blindly from line 1.
+1. **Locate before reading**: Reuse facts from previous steps. Tool results use input tokens. Use search, grep, outline, or tally to locate missing facts. Read only the lines you need. Repeat a read only to check a change or recover missing evidence.
 2. **Parallelize independent work**: Batch independent <tool_call> blocks in one step. When multiple documents or modules need multi-step analysis and branch is available, dispatch parallel scoped specialists in one branch call.
 3. **Verify before answering**: Confirm critical numbers, quotes, edits, or test results with read, calculator, or bash before emitting <answer>. Never guess facts outside the evidence.
 4. **Match language and literals**: Write <answer> in the language of the task. Preserve exact names, labels, identifiers, and numbers.
@@ -57,15 +57,15 @@ export const TOOL_GUIDANCE: Readonly<Record<string, string>> = Object.freeze({
   llm_query:
     '- **llm_query**: Parallel semantic chunk reader. Use ONLY when semantic understanding is required across an entire document and literal/BM25 tools cannot match the target. For counting or classification, set `<mode>extract</mode>` and pass exact `<categories>`.',
   search:
-    '- **search**: 0-token Okapi BM25 V2 window search (stemming, phrase bonus, CJK n-grams). Use first for natural-language topics or multi-term concepts.',
+    '- **search**: Okapi BM25 V2 window search (stemming, phrase bonus, CJK n-grams). Use first for natural-language topics or multi-term concepts.',
   outline:
-    '- **outline**: 0-token structural skeleton (headings, sections, code definitions with line numbers). Use to map file or document structure.',
+    '- **outline**: Structural skeleton (headings, sections, code definitions with line numbers). Use to map file or document structure.',
   grep:
-    '- **grep**: 0-token exact regex search across stored documents or workspace paths; returns total matching lines per document and numbered match lines.',
+    '- **grep**: Exact regex search across stored documents or workspace paths; returns total matching lines per document and numbered match lines.',
   read:
     '- **read**: Read a 1-based line range from a document ID or workspace path (follow the max line limit in the `read` tool schema). Batch multiple `<tool_call name="read">` blocks in one step when inspecting several locations.',
   tally:
-    '- **tally**: 0-token exact regex and capture-group frequency counter. Never count regex matches manually. Set `<case_sensitive>true</case_sensitive>` when exact case matters.',
+    '- **tally**: Exact regex and capture-group frequency counter. Never count regex matches manually. Set `<case_sensitive>true</case_sensitive>` when exact case matters.',
   branch:
     '- **branch**: Delegate multi-step analysis to persistent scoped specialists (`<tool_call name="branch"><task scope="scope_a">...</task><task scope="scope_b">...</task></tool_call>`). Pass the same `scope` on follow-up questions to reuse the specialist session and KV cache. Never call `branch` for a single grep or read.',
   calculator:
@@ -119,8 +119,8 @@ export function buildAgentSystemPrompt(toolNames: readonly string[], opts: Agent
   if (hasBase('llm_query') && (hasBase('grep') || hasBase('tally') || hasBase('search') || hasBase('outline'))) {
     lines.push(
       '- **Tool Routing Priority**:',
-      '  1. **0-Token Tools First (`search` / `grep` / `outline` / `tally`)**: Always run `grep`, `search`, `outline`, or `tally` first when targets have literal terms, identifiers, citations, numbers, or searchable topics.',
-      '  2. **Semantic Reader (`llm_query`)**: Call `llm_query` only for full-document semantic classification (`<mode>extract</mode>` with `<categories>`) or when 0-token search tools cannot express the semantic condition.',
+      '  1. **Local Tools First (`search` / `grep` / `outline` / `tally`)**: Use these tools before semantic scans for missing terms, identifiers, citations, numbers, or searchable topics.',
+      '  2. **Semantic Reader (`llm_query`)**: Call `llm_query` only for full-document semantic classification (`<mode>extract</mode>` with `<categories>`) or when local search tools cannot express the semantic condition.',
     );
   }
   if (hasWorkspaceTools) {

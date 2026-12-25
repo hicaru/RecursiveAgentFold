@@ -40,7 +40,7 @@ describe('RAF dashboard', () => {
       tracker.apply({ type: 'llm_call', agent: role, step: 0, role, model: 'sample', latencyMs: 1,
         usage: { promptTokens: role === 'root' ? 300 : 100, cachedTokens: 100, completionTokens: 10 } });
     }
-    expect(widget.render(120)[0]).toContain('● On  Running · cache hit 50% · ⑂ branch glm-5.3-flash');
+    expect(widget.render(120)[0]).toContain('● On  Running · cache hit 50% · root 33% · ⑂ branch glm-5.3-flash');
     tracker.endRun();
     expect(widget.render(80)[0]).toContain('● On  ✓ Done · cache hit 50%');
     widget.dispose();

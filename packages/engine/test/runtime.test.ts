@@ -3052,6 +3052,33 @@ Verified counts: key_line = 1, other_line = 2.
     ]);
   });
 
+  it('groups only large manifest deltas and keeps the full documents available', () => {
+    const store = new ContextStore();
+    store.add('base', { id: 'original/file.ts' });
+    store.add('old', { id: 'config.ts' });
+    const agent = new AgentFoldAgent({
+      llm: new ScriptedLLM(() => ''), tools: [createListDocumentsTool()], store, maxManifestDeltaTokens: 1024,
+    });
+    const state = new FoldState();
+    const request = () => agent.buildMessages('Inspect the sources', state)[1];
+    const prefix = request()?.segments?.[0]?.text;
+    store.add('new', { id: 'config.ts' });
+    expect(request()?.segments?.at(-1)?.text).toContain(store.manifestFor(['config.ts']));
+    for (let i = 0; i < 300; i++) store.add(`line ${i}`, { id: `deps/src/module_${i}.ts` });
+    store.add('not in manifest', { id: 'report', manifest: false });
+    const large = request();
+    const delta = large?.content.split('### Newly Added Documents\n')[1]?.split('\n\n###')[0] ?? '';
+    expect(large?.segments?.[0]?.text).toBe(prefix);
+    expect(delta).toContain('`config.ts`');
+    expect(delta).toContain('prefix `deps/`: 300 document(s)');
+    expect(delta).not.toMatch(/original|module_|report/);
+    expect(defaultEstimator.count(delta)).toBeLessThan(1024);
+    expect(store.get('deps/src/module_299.ts').lines).toEqual(['line 299']);
+    expect(large?.content).toContain('### Stored Reports');
+    store.delete('deps/src/module_299.ts');
+    expect(request()?.content).toContain('prefix `deps/`: 299 document(s)');
+  });
+
   it('maintains 4-zone segment invariants and keeps Zone 3a cached across multi-step follow-up turns', async () => {
     const store = new ContextStore();
     store.add('ALPHA = 10\nBETA = 20', { id: 'cfg.toml', title: 'cfg.toml' });
