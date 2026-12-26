@@ -1,8 +1,8 @@
 {
   "name": "@raf/pi-extension",
-  "version": "0.1.7",
+  "version": "0.1.15",
   "private": true,
-  "description": "Recursive AgentFold for pi: native-step RAF root loop, scoped branch specialists, llm_query reader, live agent UI.",
+  "description": "Recursive AgentFold for pi: native tools, a subagents shell command and automatic context folding.",
   "type": "module",
   "keywords": [
     "pi-package"
@@ -23,7 +23,6 @@
   "devDependencies": {
     "@earendil-works/pi-ai": "1.5.2",
     "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-tui": "1.5.2",
-    "typebox": "1.4.6"
+    "@earendil-works/pi-tui": "1.5.2"
   }
 }

@@ -1,13 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
-import type { ChatMessage, LLMResponse } from '@raf/engine/source';
+import type { ChatMessage } from '@raf/engine/source';
 import {
-  addUsage,
   applyCacheBreakpointsToPayload,
   emptyUsage,
   ModelClient,
   modelSpec,
-  PrefetchedRootClient,
   reasoningOf,
   supportsExplicitCacheBlocks,
   toEngineResponse,
@@ -60,16 +58,6 @@ describe('llm mappers', () => {
     expect(usage).toEqual({ promptTokens: 1000, completionTokens: 50, cachedTokens: 700, reasoningTokens: 20 });
   });
 
-  it('adds usage records including cost', () => {
-    const a = addUsage(
-      { ...emptyUsage(), input: 1, cost: { ...emptyUsage().cost, total: 0.25 } },
-      { ...emptyUsage(), input: 2, output: 3, cost: { ...emptyUsage().cost, total: 0.5 } },
-    );
-    expect(a.input).toBe(3);
-    expect(a.output).toBe(3);
-    expect(a.cost.total).toBeCloseTo(0.75);
-  });
-
   it('converts an assistant message to an engine response', () => {
     const response = toEngineResponse(
       assistant({
@@ -89,15 +77,14 @@ describe('llm mappers', () => {
     expect(response.usage.promptTokens).toBe(10);
   });
 
-  it('re-encodes a native tool call as protocol text', () => {
+  it('does not turn native tool calls into text', () => {
     const response = toEngineResponse(
       assistant({
         content: [{ type: 'toolCall', id: 'call_1', name: 'grep', arguments: { pattern: 'key' } }],
         stopReason: 'toolUse',
       }),
     );
-    expect(response.text).toContain('<tool_call>');
-    expect(response.text).toContain('"name":"grep"');
+    expect(response.text).toBe('');
     expect(response.finishReason).toBe('toolUse');
   });
 
@@ -113,27 +100,6 @@ describe('llm mappers', () => {
     expect(messages.map((message) => message.role)).toEqual(['system', 'user', 'assistant']);
     expect(messages[0]).toMatchObject({ role: 'system', content: 'SYS' });
     expect(messages[2]).toMatchObject({ role: 'assistant', model: 'glm-5.3' });
-  });
-
-  it('consumes a prefetched native response only for the exact messages', async () => {
-    const usage = { promptTokens: 0, completionTokens: 0, cachedTokens: 0 };
-    const liveResponse: LLMResponse = { text: 'live', model: 'live', latencyMs: 0, usage };
-    const live = {
-      profile: { name: 'live', contextWindow: 1000, maxOutputTokens: 100 },
-      complete: vi.fn(async (): Promise<LLMResponse> => liveResponse),
-    };
-    const client = new PrefetchedRootClient(live as unknown as ModelClient);
-    const messages: ChatMessage[] = [{ role: 'user', content: 'Q' }];
-    const native: LLMResponse = { text: 'native', model: 'native', latencyMs: 1, usage };
-
-    client.prefetch(messages, native);
-    await expect(client.complete({ messages })).resolves.toBe(native);
-    expect(live.complete).not.toHaveBeenCalled();
-
-    client.prefetch(messages, native);
-    const clonedFirst: ChatMessage = { role: 'user', content: 'Q' };
-    await expect(client.complete({ messages: [clonedFirst] })).resolves.toBe(liveResponse);
-    expect(live.complete).toHaveBeenCalledTimes(1);
   });
 
   it('surfaces the AbortSignal timeout reason instead of generic fetch abort strings', async () => {

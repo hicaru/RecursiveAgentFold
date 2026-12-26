@@ -38,7 +38,7 @@ function tier(
 }
 
 /**
- * Resolve the root, branch (subagent), and reader (llm_query) models.
+ * Resolve the root, branch (subagent), and reader models.
  * The root is the native `/model` selection. The reader never thinks.
  */
 export function resolveRoutes(ctx: ExtensionContext, config: RafConfig): Routes | undefined {

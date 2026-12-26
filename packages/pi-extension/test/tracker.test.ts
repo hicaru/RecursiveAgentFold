@@ -27,11 +27,12 @@ function scenario(): AgentEvent[] {
     { type: 'fold', agent: 'specialist#1@1', step: 0, outcome: { directive: { range: [0, 0], summary: 'read files' }, kind: 'granular', retractedBlocks: 0, corrections: [], firstChangedBlock: 0 } },
     { type: 'tool_result', agent: 'specialist#1@1', step: 0, name: 'read', observation: 'doc lines 1-40', tokens: 40 },
     { type: 'run_end', agent: 'specialist#1@1', depth: 1, steps: 1, terminated: 'answer' },
-    { type: 'branch_report', agent: 'root', step: 0, scope: 'packages/engine', reportId: 'branch_report_x', tokens: 500, lines: 30 },
     { type: 'tool_result', agent: 'root', step: 0, name: 'branch', observation: '[Subtask #1] ok', tokens: 60 },
     { type: 'step_start', agent: 'root', depth: 0, step: 1, contextTokens: 5000, blocks: 1 },
-    { type: 'llm_query', agent: 'root', step: 1, query: 'count entities', mode: 'extract', chunks: 6, relevant: 4, errors: 0, memoHits: 2, chunkTokens: 8192, calls: 4, usage: { promptTokens: 20_000, completionTokens: 200, cachedTokens: 1000 } },
-    { type: 'format_error', agent: 'root', step: 1, errors: ['missing answer tag'], attempt: 0, raw: 'oops' },
+    { type: 'llm_call', role: 'reader', model: 'reader', agent: 'root', latencyMs: 20,
+      usage: { promptTokens: 20_000, completionTokens: 200, cachedTokens: 1000 } },
+    { type: 'llm_call', role: 'fold', model: 'reader', agent: 'root', latencyMs: 10,
+      usage: { promptTokens: 800, completionTokens: 100, cachedTokens: 0 } },
     {
       type: 'fold',
       agent: 'root',
@@ -63,52 +64,20 @@ describe('RunTracker', () => {
     expect(run.agents).toBe(2);
     expect(run.folds).toBe(2);
     expect(run.deepFolds).toBe(1);
-    expect(run.formatErrors).toBe(1);
-    expect(run.reports).toBe(1);
     expect(run.queries).toBe(1);
-    expect(run.queryChunks).toBe(6);
+    expect(run.summaryCalls).toBe(1);
     expect(run.roles.root).toEqual({ calls: 1, promptTokens: 4000, cachedTokens: 3200, completionTokens: 120, costUsd: 0 });
     expect(run.roles.branch.calls).toBe(1);
-    expect(run.roles.llm_query.promptTokens).toBe(20_000);
+    expect(run.roles.reader.promptTokens).toBe(20_800);
   });
 
-  it('attributes sub-agents to the root tool call that started them', () => {
+  it('counts live reader calls', () => {
     const tracker = new RunTracker();
     tracker.startRun();
-    tracker.apply({ type: 'run_start', agent: 'root', depth: 0, question: 'q' });
-    tracker.beginCall('call-1', 'branch');
-    const events = scenario().slice(2, 12);
-    applyAll(tracker, events);
-    tracker.endCall('call-1');
-    const call = tracker.callSnapshot('call-1');
-    expect(call?.tool).toBe('branch');
-    expect(call?.agents.map((agent) => agent.name)).toEqual(['specialist#1@1']);
-    expect(call?.startedAt).toBeGreaterThan(0);
-  });
-
-  it('keeps concurrent branch and reader events with their own tool calls', () => {
-    const tracker = new RunTracker();
-    tracker.startRun();
-    tracker.beginCall('a', 'branch');
-    tracker.beginCall('b', 'llm_query');
-    tracker.readerStarted('a');
-    tracker.readerStarted('b');
-    for (const event of scenario()) tracker.apply(event, 1, 'a');
-    tracker.readerEnded('a');
-    tracker.endCall('a');
-    expect(tracker.callSnapshot('a')?.agents).toHaveLength(1);
-    expect(tracker.callSnapshot('a')?.queries).toHaveLength(1);
-    expect(tracker.callSnapshot('b')).toMatchObject({ agents: [], queries: [], readerDone: 0, readerActive: 1 });
-  });
-
-  it('counts live reader chunk calls', () => {
-    const tracker = new RunTracker();
-    tracker.startRun();
-    tracker.beginCall('c', 'llm_query');
     tracker.readerStarted();
     tracker.readerStarted();
     tracker.readerEnded();
-    expect(tracker.callSnapshot('c')).toMatchObject({ readerDone: 1, readerActive: 1 });
+    expect(tracker.activeReaders).toBe(1);
   });
 
   it('merges finished runs into session totals', () => {
@@ -135,16 +104,13 @@ describe('RunTracker', () => {
     one.steps = 1;
     one.folds = 2;
     one.deepFolds = 3;
-    one.formatErrors = 4;
-    one.budgetCondensations = 5;
-    one.reports = 6;
     one.queries = 7;
-    one.queryChunks = 8;
+    one.summaryCalls = 8;
     one.agents = 9;
     one.errors = 10;
     one.roles.root.calls = 11;
     one.roles.branch.promptTokens = 12;
-    one.roles.llm_query.costUsd = 0.5;
+    one.roles.reader.costUsd = 0.5;
     mergeTotals(a, one);
     expect(a).toEqual(one);
   });

@@ -27,3 +27,6 @@ export * from './agent/events.js';
 export * from './agent/run-events.js';
 export * from './agent/agent-fold.js';
 export * from './runtime.js';
+export * from './native/shell.js';
+export * from './native/subagents.js';
+export * from './native/memory.js';

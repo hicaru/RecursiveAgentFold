@@ -87,7 +87,7 @@ export async function openRafSettings(
       {
         id: 'readerModel',
         label: 'reader model',
-        description: 'Non-thinking reader for llm_query chunk scans. Empty = the root model.',
+        description: 'Model for memory summaries and subagents -t llm. Empty = the root model.',
         currentValue: draft.readerModel === '' ? '(root)' : shortModel(draft.readerModel),
         submenu: modelSubmenu(
           'Reader model',
@@ -99,29 +99,22 @@ export async function openRafSettings(
       {
         id: 'reserve',
         label: 'reader reserve',
-        description: 'Reader window fraction kept free. Smaller = bigger chunks.',
+        description: 'Keep this part of the reader window free for output.',
         currentValue: percent(config.reserve),
         values: Array.from({ length: 9 }, (_, i) => percent(RESERVE_RANGE.min + i * RESERVE_RANGE.step)),
       },
       {
         id: 'concurrency',
         label: 'parallel calls',
-        description: 'Parallel branch and llm_query calls.',
+        description: 'Parallel model calls for tasks and memory.',
         currentValue: String(config.concurrency),
         values: Array.from({ length: CONCURRENCY_RANGE.max }, (_, i) => String(i + 1)),
       },
       {
         id: 'deepStudy',
-        label: 'deep-study protocol',
+        label: 'deep study',
         description: 'Delegate repository-wide studies to scoped specialists.',
         currentValue: onOff(config.deepStudy),
-        values: [...ON_OFF],
-      },
-      {
-        id: 'indexWorkspace',
-        label: 'index workspace',
-        description: 'Add workspace files to the RAF context store at run start.',
-        currentValue: onOff(config.indexWorkspace),
         values: [...ON_OFF],
       },
       {
@@ -156,9 +149,6 @@ export async function openRafSettings(
           return;
         case 'deepStudy':
           commitDraft({ ...draft, deepStudy: newValue === 'on' });
-          return;
-        case 'indexWorkspace':
-          commitDraft({ ...draft, indexWorkspace: newValue === 'on' });
           return;
         case 'enabled':
           onToggle(newValue === 'on');

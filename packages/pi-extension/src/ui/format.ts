@@ -1,20 +1,3 @@
-import { truncateToWidth } from '@earendil-works/pi-tui';
-
-/**
- * Shared formatting: numbers, glyphs, text shaping.
- *
- * Every measurable value is a plain number with a short unit (`72%`, `253k`,
- * `$0.03`, `1.8s`). No progress bars, no sparklines, no box art.
- */
-const SPINNER = Object.freeze(['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const);
-
-const SPINNER_MS = 90;
-
-/** Braille spinner frame for `now`. */
-export function spinnerFrame(now: number): string {
-  return SPINNER[Math.floor(now / SPINNER_MS) % SPINNER.length] ?? '⠋';
-}
-
 /** `1234` → `1.2K`, `1234567` → `1.2M`. */
 export function tokens(n: number): string {
   const abs = Math.abs(n);
@@ -44,34 +27,14 @@ export function duration(ms: number): string {
   return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
 }
 
-/** Short badge per tool name. */
-const BADGES: Readonly<Record<string, string>> = Object.freeze({
-  add_document: 'AD',
-  list_documents: 'LD',
-  llm_query: 'LQ',
-  search: 'SR',
-  outline: 'OL',
-  grep: 'GR',
-  read: 'RD',
-  tally: 'TL',
-  branch: 'BR',
-  calculator: '±',
-});
-
-/** `branch` → `BR`, unknown names get their first two letters uppercased. */
-export function badge(name: string): string {
-  if (name.startsWith('mcp__')) return 'MC';
-  return BADGES[name] ?? name.slice(0, 2).toUpperCase();
-}
-
 /** Strip the provider prefix: `openai/gpt-5` → `gpt-5`. */
 export function shortModel(spec: string): string {
   const slash = spec.indexOf('/');
   return slash === -1 ? spec : spec.slice(slash + 1);
 }
 
-/** Role glyphs: root ◉, branch ⑂, llm_query ⟂. */
-export const ROLE_GLYPH = Object.freeze({ root: '◉', branch: '⑂', llm_query: '⟂' } as const);
+/** Role glyphs: root ◉, branch ⑂, reader ⟂. */
+export const ROLE_GLYPH = Object.freeze({ root: '◉', branch: '⑂', reader: '⟂' } as const);
 
 /** Glyph for a role. */
 export function roleGlyph(role: keyof typeof ROLE_GLYPH): string {
@@ -89,9 +52,4 @@ export function joinParts(parts: readonly (string | undefined | false)[]): strin
 /** `1 task` / `3 tasks`. */
 export function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
   return `${count} ${count === 1 ? singular : pluralForm}`;
-}
-
-/** Clip plain text to `width` glyphs, adding `…` when truncated. */
-export function clip(text: string, width: number): string {
-  return truncateToWidth(text, width);
 }

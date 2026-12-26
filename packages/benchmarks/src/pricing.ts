@@ -16,10 +16,10 @@ const PRICES: Readonly<Record<string, TokenPrice>> = Object.freeze({
 });
 
 /** Env override for any model: RAF_PRICE_INPUT / RAF_PRICE_CACHED / RAF_PRICE_OUTPUT. */
-function envPrice(): TokenPrice | undefined {
-  const input = process.env.RAF_PRICE_INPUT;
-  const cached = process.env.RAF_PRICE_CACHED;
-  const output = process.env.RAF_PRICE_OUTPUT;
+export function envPrice(prefix = 'RAF_PRICE'): TokenPrice | undefined {
+  const input = process.env[`${prefix}_INPUT`];
+  const cached = process.env[`${prefix}_CACHED`];
+  const output = process.env[`${prefix}_OUTPUT`];
   if (input === undefined || cached === undefined || output === undefined) return undefined;
   return Object.freeze({ input: Number(input), cached: Number(cached), output: Number(output) });
 }

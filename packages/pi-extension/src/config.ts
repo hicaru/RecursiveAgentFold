@@ -17,10 +17,9 @@ export interface RafConfig {
   /** `provider/id` of the branch (subagent) model. Empty means the root model. */
   readonly branchModel: string;
   readonly branchThinking: ThinkingSetting;
-  /** `provider/id` of the llm_query reader model. Empty means the root model. */
+  /** `provider/id` of the reader and fold model. Empty means the root model. */
   readonly readerModel: string;
   readonly deepStudy: boolean;
-  readonly indexWorkspace: boolean;
 }
 
 export const DEPTH_RANGE = Object.freeze({ min: 1, max: 3 });
@@ -36,7 +35,6 @@ export const DEFAULT_CONFIG: RafConfig = Object.freeze({
   branchThinking: 'inherit',
   readerModel: '',
   deepStudy: false,
-  indexWorkspace: true,
 });
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -73,7 +71,6 @@ export function sanitizeConfig(value: unknown): RafConfig {
     branchThinking: toThinking(src.branchThinking),
     readerModel: toModelSpec(src.readerModel),
     deepStudy: src.deepStudy === true,
-    indexWorkspace: src.indexWorkspace !== false,
   });
 }
 
@@ -87,8 +84,7 @@ export function configEquals(a: RafConfig, b: RafConfig): boolean {
     a.branchModel === b.branchModel &&
     a.branchThinking === b.branchThinking &&
     a.readerModel === b.readerModel &&
-    a.deepStudy === b.deepStudy &&
-    a.indexWorkspace === b.indexWorkspace
+    a.deepStudy === b.deepStudy
   );
 }
 

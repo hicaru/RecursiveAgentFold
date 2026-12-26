@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { DEFAULT_DOCUMENT_TOOL_OPTIONS, DEFAULT_MAX_OBSERVATION_TOKENS } from '@raf/engine';
+import { runPiComparison } from './pi-ab/run.js';
 import { compareRuns } from './compare.js';
 import { createModels, loadEnv, repoRoot } from './config.js';
 import { buildCodeGraphTasks } from './codegraph/codegraph.js';
@@ -24,6 +25,7 @@ const HELP = `Recursive AgentFold benchmarks
 Usage: pnpm bench <command> [options]
 
 Commands:
+  pi-ab                          Compare native pi and pi + RAF (macOS, live calls)
   models                         List models exposed by the configured endpoint
   prompt-check                   Live check of the Chinese prompts: per-tool probes, folding, reader, e2e
   compare <oldDir> <newDir>      Compare two result dirs by task id (score, steps, format, tokens)
@@ -55,6 +57,16 @@ Common options:
   --no-share-memo                do not share the llm_query memo across questions of one context
   --only <name>                  prompt-check only: a tool name, folding, reader or e2e
   --system-extra <text>          append text to the agent system prompt (static, for A/B)
+
+pi-ab:
+  --against raf|subagents|tiers             Full RAF (default), Bash workers or three arms
+  --branch-model <id> --query-model <id>   Worker and one-shot model IDs for tiers
+  --root-model <id> --root-base-url <url>   Use RAF_ROOT_API_KEY
+  --only ledger|route|recall|repair          Run one pair per seed
+  --only deep|delegate|pipeline              Run an optional diagnostic
+  --fixture <name>                          Repair a pinned local project
+  --only inspect|audit                       Review one file or the full project
+  --seed 42 --repeats 1 --max-calls 24 --timeout-ms 180000
 
 oolong / fetch-oolong:
   --dataset <name>               default trec_coarse
@@ -106,6 +118,11 @@ async function main() {
     allowPositionals: true,
     options: {
       method: { type: 'string', default: 'raf' },
+      against: { type: 'string' },
+      fixture: { type: 'string' },
+      repeats: { type: 'string', default: '1' },
+      'max-calls': { type: 'string', default: '24' },
+      'timeout-ms': { type: 'string', default: '180000' },
       'root-model': { type: 'string' },
       'root-base-url': { type: 'string' },
       'branch-model': { type: 'string' },
@@ -166,6 +183,12 @@ async function main() {
   if (!['raf', 'dsh', 'agentfold', 'direct'].includes(method)) throw new Error(`unknown --method ${method}`);
   // --out is relative to where the user invoked pnpm (INIT_CWD), not the package dir
   const outDir = values.out ? resolve(process.env.INIT_CWD ?? process.cwd(), values.out) : join(root, 'results', `${stamp}-${cmd}-${method}`);
+  if (cmd === 'pi-ab') {
+    if (values.mock) throw new Error('pi-ab uses live requests. Omit --mock to continue.');
+    return runPiComparison({ fixture: values.fixture, against: values.against, branch: values['branch-model'], reader: values['query-model'], model: values['root-model'], baseUrl: values['root-base-url'], outDir,
+      seed: Number(values.seed), repeats: Number(values.repeats), maxCalls: Number(values['max-calls']),
+      timeoutMs: Number(values['timeout-ms']), only: values.only });
+  }
   const modelOverrides = {
     rootModel: values['root-model'],
     rootBaseUrl: values['root-base-url'],

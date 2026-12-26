@@ -28,7 +28,7 @@ function withHint(left: string, width: number, ...hints: string[]): string {
 }
 
 function routeLabel(theme: Theme, role: keyof Routes, route: Route | undefined): string {
-  const glyph = roleGlyph(role === 'reader' ? 'llm_query' : role);
+  const glyph = roleGlyph(role);
   const label = theme.fg('toolTitle', `${glyph} ${role}`);
   return `${label} ${route ? modelLabel(route) : '—'}`;
 }
@@ -123,7 +123,7 @@ export class RafWidget {
     const roles = tracker.sessionTotals().roles;
     const hit = percent(cacheRate(Object.values(roles)));
     const details = [theme.fg('muted', `cache hit ${hit}`)];
-    if (this.enabled && roles.root.promptTokens > 0 && (roles.branch.promptTokens > 0 || roles.llm_query.promptTokens > 0)) {
+    if (this.enabled && roles.root.promptTokens > 0 && (roles.branch.promptTokens > 0 || roles.reader.promptTokens > 0)) {
       details.push(theme.fg('muted', `root ${percent(cacheRate([roles.root]))}`));
     }
     const showRoutes = this.enabled && !tracker.active && routes !== undefined;
@@ -145,7 +145,7 @@ export class RafWidget {
       const metrics = joinParts([
         plural(run.steps, 'step'), plural(run.folds, 'fold'),
         context > 0 && `${tokens(context)} context`,
-        run.queryChunks > 0 && plural(run.queryChunks, 'chunk'),
+        run.queries > 0 && plural(run.queries, 'LLM call'),
       ]);
       lines.push(theme.fg('muted', metrics));
     } else if (showRoutes) {

@@ -2,9 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Theme } from '@earendil-works/pi-coding-agent';
 import { visibleWidth, type TUI } from '@earendil-works/pi-tui';
 import type { Routes } from '../src/routes.js';
-import { RunTracker, type AgentSnapshot, type CallSnapshot } from '../src/tracker.js';
+import { RunTracker } from '../src/tracker.js';
 import { RafWidget } from '../src/ui/live.js';
-import { rafRenderCall, rafRenderResult } from '../src/ui/renderers.js';
 
 const theme = {
   fg: (_color: string, text: string) => text,
@@ -71,7 +70,6 @@ describe('RAF dashboard', () => {
       tracker.startRun();
       tracker.apply({ type: 'run_start', agent: 'root', depth: 0, question: 'Study' });
       tracker.apply({ type: 'step_start', agent: 'root', depth: 0, step: 4, contextTokens: 25000, blocks: 4 });
-      tracker.beginCall('b', 'branch');
       tracker.readerStarted();
       for (let i = 1; i <= 5; i++) {
         const agent = `agent-${i}`;
@@ -100,72 +98,5 @@ describe('RAF dashboard', () => {
       widget.dispose();
       vi.useRealTimers();
     }
-  });
-});
-
-describe('BR branch renderer', () => {
-  it('does not mark failed tools as successful', () => {
-    const result = rafRenderResult(
-      { content: [{ type: 'text', text: 'File not found' }], details: { tool: 'read', lines: 1, chars: 14 } },
-      { expanded: false, isPartial: false }, theme, { isError: true },
-    ).render(60).join('\n');
-    expect(result).toContain('File not found');
-    expect(result).toContain('✗ Tool failed');
-    expect(result).not.toContain('✔');
-  });
-
-  it('keeps the parent rail through nested specialists and shows cache and context', () => {
-    const callHeader = rafRenderCall('branch', '')({ scope: 'packages/engine', task: 'Inspect' }, theme)
-      .render(200)
-      .map((line) => line.trimEnd());
-    expect(callHeader).toEqual(['BR branch packages/engine']);
-
-    const mkAgent = (name: string, depth: number, scope: string, parent: string): AgentSnapshot => ({
-      name,
-      depth,
-      parent,
-      scope,
-      task: 'Inspect',
-      status: 'running',
-      step: 1,
-      steps: 1,
-      contextTokens: 24_000,
-      blocks: 2,
-      folds: 0,
-      deepFolds: 0,
-      promptTokens: 24_000,
-      cachedTokens: 4_080,
-      completionTokens: 500,
-      calls: 1,
-      startedAt: 1_000,
-      log: [],
-    });
-
-    const call: CallSnapshot = {
-      tool: 'branch',
-      startedAt: 1_000,
-      agents: [
-        mkAgent('sub_1', 1, 'packages/engine', 'root'),
-        mkAgent('sub_1_1', 2, 'packages/subs', 'sub_1'),
-        mkAgent('sub_2', 1, 'packages/test', 'root'),
-      ],
-      queries: [],
-      readerActive: 0,
-      readerDone: 0,
-    };
-
-    const resultLines = rafRenderResult(
-      { content: [{ type: 'text', text: 'running…' }], details: { tool: 'branch', call, lines: 0, chars: 0 } },
-      { expanded: false, isPartial: true },
-      theme,
-    )
-      .render(200)
-      .map((line) => line.trimEnd());
-
-    expect(resultLines).toHaveLength(4);
-    expect(resultLines[0]).toMatch(/^. branch 3 running · 0\/3 done$/);
-    expect(resultLines[1]).toMatch(/^├─ . packages\/engine 1 step · cache 17% · 24K$/);
-    expect(resultLines[2]).toMatch(/^│  ╰─ . packages\/subs 1 step · cache 17% · 24K$/);
-    expect(resultLines[3]).toMatch(/^╰─ . packages\/test 1 step · cache 17% · 24K$/);
   });
 });

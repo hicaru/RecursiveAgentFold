@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.1.15 — Real project repair benchmark
+
+- Load pinned text files from a local Git clone. Apply known changes to a private copy.
+- Check repairs with hidden behavior tests. Measure simultaneous worker requests and input size by role.
+
+## 0.1.14 — Local and full code review in pi
+
+- Test one file or a full generated project on the same source tree.
+- Score missed defects and false positives separately from delegation.
+
+## 0.1.13 — Compare model tiers in pi
+
+- Run plain pi, single-model workers and mixed-model workers on the same inputs.
+- Check nested one-shot calls and count each model at its own token rates.
+
+## 0.1.12 — Bash subagents without Fold
+
+- Add an alternate pi entry point. Keep the native root history and pi compaction. Resume workers with their original messages.
+- Compare plain pi with Bash subagents on the same inputs. Check that neither root nor workers run Fold.
+
+## 0.1.11 — Paired pi benchmark
+
+- Run the same seeded tasks with native pi and pi with RAF. Alternate the order. Check files, scripts and read results.
+- Count calls from all agents against one limit. Report usage, cache reads, estimated cost, repeat calls, task routing and recall.
+- Check folded facts before the agent writes its answer. Keep the longer Deep Fold test separate.
+
+## 0.1.10 — Task types and persistent tool status
+
+- Distinguish new subagents, follow-ups by ID and one-shot text requests. Show a recovery command for invalid follow-ups. Put previous notes before a new request on resume.
+- Keep recent tool outcomes and task status separate from model summaries. Preserve them across deep folds, compaction and session reloads.
+- Limit the status text and show only the current agent's tasks. Distinguish long labels that share a prefix.
+
+## 0.1.9 — Short command usage and smaller folds
+
+- Send only the Bash synopsis to agents. Show full command help on demand with `subagents -h`.
+- Keep short tool records exact without a reader call. Still merge them in deep folds. Reject summaries that expand the input.
+- Summarize the work log without replaying the active task to the reader. Track each root tool call in a batch.
+
+## 0.1.8 — Native pi tools and the subagents command
+
+- Keep pi tool calls and final answers native. Remove the RAF tool aliases, XML protocol and workspace index from the pi extension.
+- Add a local `subagents` command with background jobs, follow-ups, pipes and one-shot reader calls. Run child tools through pi permission checks.
+- Move granular and deep folds to a separate reader request. Keep the latest exchange intact. Use local notes if the request fails.
+- Share the scheduler, shell bridge and fold memory across host adapters. Keep the standalone benchmark and DSH paths unchanged.
+
 ## 0.1.7 — Keep the pi prefix across image results
 
 - Keep images in the root window. Refer to identical images already in that window instead of attaching them again.

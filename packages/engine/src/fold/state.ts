@@ -196,13 +196,14 @@ export class FoldState {
   }
 }
 
-/** Used when the model omits/garbles its folding directive. */
-export function fallbackSummary(i: Interaction, maxObsChars = 600): string {
-  const obs = i.observation.replace(/\s+/g, ' ').trim();
+export function describeCalls(i: Interaction): string {
   const callList = i.actions && i.actions.length > 1 ? i.actions : [i.action];
   const callsDesc = callList.map((a) => `${a.name}(${JSON.stringify(a.arguments)})`).join(', ');
-  return (
-    `${i.motivation ? `${i.motivation.trim()} ` : ''}Called ${callsDesc}. ` +
-    `Result (truncated): ${obs.length > maxObsChars ? `${obs.slice(0, maxObsChars)}…` : obs}`
-  );
+  return `${i.motivation ? `${i.motivation.trim()} ` : ''}Called ${callsDesc}.`;
+}
+
+/** Use short notes when the model omits the fold. */
+export function fallbackSummary(i: Interaction, maxObsChars = 600): string {
+  const obs = i.observation.replace(/\s+/g, ' ').trim();
+  return `${describeCalls(i)} Result (truncated): ${obs.length > maxObsChars ? `${obs.slice(0, maxObsChars)}…` : obs}`;
 }

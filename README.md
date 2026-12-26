@@ -4,6 +4,22 @@
 
 Use the [pi extension](packages/pi-extension/README.md) to run RAF inside pi. It starts on. Use `/raf off` to disable it and `/raf` to open settings.
 
+To keep pi history and compaction without Fold, load only the [Bash subagents entry](packages/pi-extension/README.md#bash-subagents-without-fold): `pi -ne -e ./packages/pi-extension/subagents.ts`.
+
+In pi, use the normal host tools and one extra Bash command:
+
+```bash
+subagents -p 'Review the implementation'
+subagents -l
+subagents -w a1
+subagents a1 -p 'Check the tests too' -w
+git diff | subagents -t llm -p 'Summarize the changes' -w
+```
+
+See [pi vs Bash subagents or full RAF](docs/PI-AB.md) for the paired live benchmark and its limits. The [Three.js repair test](docs/PI-AB.md#threejs-repair--0115) uses a pinned public source tree and hidden behavior checks.
+
+The pi adapter runs a separate reader call for memory. Neither the root agent nor its children write XML. The algorithm description and benchmark results below refer to the standalone runtime, not measurements of the new pi adapter.
+
 ![Recursive AgentFold benchmark overview](https://github.com/hicaru/RecursiveAgentFold/blob/master/img/bench-overview.png?raw=true)
 
 *58 tasks · 50 solved · 0.9202 mean score · 3.48 steps per task · $0.063 per task. Generated from `results/` by `img/render_overview.py`.*

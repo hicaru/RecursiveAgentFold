@@ -1,7 +1,6 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type {
@@ -221,6 +220,26 @@ function createHarness(cwd: string, configPath: string, factory: typeof rafExten
 }
 
 describe('rafExtension integration', () => {
+  it('keeps custom Bash, native history and compaction without RAF controls in subagents mode', async () => {
+    const cwd = createTempDir();
+    const h = createHarness(cwd, join(cwd, 'raf.json'), (pi, options) => rafExtension(pi, { ...options, subagentsOnly: true }));
+    await h.emit('session_start', {});
+    await h.emit('before_agent_start', { messageType: 'user', prompt: 'Continue' });
+    const messages = [
+      { role: 'system', content: 'First', timestamp: 1 },
+      { role: 'user', content: 'Earlier', timestamp: 2 },
+      { role: 'system', content: 'Update', timestamp: 3 },
+      { role: 'user', content: 'Continue', timestamp: 4 },
+    ];
+    const result = await h.emit('context_with_system', { messages });
+    expect(result).toEqual({ messages });
+    expect(await h.emit('session_before_compact', { preparation: { firstKeptEntryId: 'e' } })).toBeUndefined();
+    expect(h.widgets.size).toBe(0);
+    await expect(h.runCommand('raf', 'status')).rejects.toThrow('Missing command');
+    await h.emit('session_shutdown', {});
+    expect(h.entries.map(entry => entry.customType)).toEqual(['subagents-run']);
+  });
+
   it('shows only status and leaves the host loadout and requests intact when off', async () => {
     const cwd = createTempDir();
     const path = join(cwd, 'raf.json');
@@ -266,7 +285,7 @@ describe('rafExtension integration', () => {
     h.pi.setActiveTools(['bash', 'search']);
     await h.emit('session_start', {});
     expect(h.tools.get('search')).toBe(search);
-    expect(h.getActiveTools()).toContain('raf_search');
+    expect(h.getActiveTools()).toEqual(['bash', 'search']);
     await h.emit('before_agent_start', { messageType: 'user', prompt: 'Look up a word' });
     const messages = [
       { role: 'system', content: 'User system prompt', sections: { project_context: 'old rules' }, timestamp: 1 },
@@ -310,22 +329,7 @@ describe('rafExtension integration', () => {
     // `RAF ○ idle` (`raf-stats`) widget is never registered.
     expect(harness.widgets.has('raf-stats')).toBe(false);
 
-    // RAF tools are active, branch declares `reachesTools: () => "all"`, and prepareArguments normalizes any format.
-    expect(harness.getActiveTools()).toContain('branch');
-    expect(harness.getActiveTools()).toContain('llm_query');
-    expect(harness.tools.get('branch')?.reachesTools?.({})).toBe('all');
-    expect(
-      harness.tools.get('branch')?.prepareArguments?.(
-        '[[tasks]]\nscope = "packages/engine"\ntask = "Audit engine"\n[[tasks]]\nscope = "packages/pi-extension"\ntask = "Audit UI"',
-      ),
-    ).toEqual({
-      tasks: [
-        { scope: 'packages/engine', task: 'Audit engine' },
-        { scope: 'packages/pi-extension', task: 'Audit UI' },
-      ],
-    });
-
-    expect(harness.getActiveTools()).toEqual(expect.arrayContaining(['raf_read', 'raf_grep']));
+    expect(harness.getActiveTools()).toEqual(['read', 'grep', 'bash']);
     const toolCtx = { ...harness.ctx, tools: [], executeTool: vi.fn() } as unknown as ExtensionToolContext;
     const fallbackRead = await harness.tools.get('read')?.execute(
       'tc_fallback',
@@ -354,355 +358,20 @@ describe('rafExtension integration', () => {
     expect(nativeText).toContain('needle-token');
   });
 
-  it('drives a complete pi turn lifecycle and persists raf-state and raf-run entries', async () => {
+  it.each(['stop', 'error'] as const)('leaves native %s responses intact and records the outcome', async stopReason => {
     const cwd = createTempDir();
-    writeFileSync(join(cwd, 'service.ts'), 'export const PORT = 8080;\n', 'utf8');
-    const configPath = join(cwd, 'raf.json');
-    const harness = createHarness(cwd, configPath);
-
-    await harness.emit('session_start', { type: 'session_start' });
-
-    const userMsg: AgentMessage = {
-      role: 'user',
-      content: [{ type: 'text', text: 'What port does service.ts export?' }],
-      timestamp: Date.now(),
+    const h = createHarness(cwd, join(cwd, 'raf.json'));
+    await h.emit('session_start', {});
+    const user = { role: 'user', content: 'Question', timestamp: 1 };
+    await h.emit('before_agent_start', { messageType: 'user', prompt: user.content });
+    await h.emit('context_with_system', { messages: [user] });
+    const message: AssistantMessage = {
+      role: 'assistant', content: [{ type: 'text', text: 'plain answer' }], api: MODEL.api,
+      model: MODEL.id, provider: MODEL.provider, usage: emptyUsage(), stopReason, timestamp: 2,
+      errorMessage: stopReason === 'error' ? 'provider failure' : undefined,
     };
-    harness.messages.push(userMsg);
-
-    await harness.emit('before_agent_start', {
-      type: 'before_agent_start',
-      messageType: 'user',
-      prompt: 'What port does service.ts export?',
-    });
-    expect(harness.widgets.has('raf-live')).toBe(true);
-
-    const step0Ctx = (await harness.emit('context_with_system', {
-      type: 'context_with_system',
-      messages: [...harness.messages],
-    })) as { messages: unknown[] } | undefined;
-    expect(step0Ctx?.messages.length).toBeGreaterThanOrEqual(2);
-
-    expect(harness.getWidgetLines('raf-live')?.[0]).toContain('● On  Running');
-
-    // Step 0 assistant response -> tool call `grep`
-    const rawStep0: AssistantMessage = {
-      role: 'assistant',
-      content: [
-        {
-          type: 'text',
-          text: '<motivation>Check PORT in service.ts.</motivation><tool_call>{"name":"grep","arguments":{"pattern":"PORT"}}</tool_call>',
-        },
-      ],
-      api: MODEL.api,
-      provider: MODEL.provider,
-      model: MODEL.id,
-      usage: emptyUsage(),
-      stopReason: 'stop',
-      timestamp: Date.now(),
-    };
-    const end0 = (await harness.emit('message_end', {
-      type: 'message_end',
-      message: rawStep0,
-    })) as { message: AssistantMessage } | undefined;
-    expect(end0?.message.stopReason).toBe('toolUse');
-    if (end0 === undefined) return;
-    harness.messages.push(end0.message);
-
-    const callBlock = end0.message.content.find((b) => b.type === 'toolCall');
-    expect(callBlock?.type).toBe('toolCall');
-    if (callBlock === undefined || callBlock.type !== 'toolCall') return;
-
-    const toolCtx = { ...harness.ctx, tools: [], executeTool: vi.fn() } as unknown as ExtensionToolContext;
-    const grepOutcome = await harness.tools.get('grep')?.execute(
-      callBlock.id,
-      callBlock.arguments as never,
-      undefined,
-      undefined,
-      toolCtx,
-    );
-    expect(grepOutcome).toBeDefined();
-    if (grepOutcome === undefined) return;
-    harness.messages.push({
-      role: 'toolResult',
-      toolCallId: callBlock.id,
-      toolName: 'grep',
-      content: grepOutcome.content,
-      isError: false,
-      timestamp: Date.now(),
-    });
-
-    // Step 1 request + final answer
-    await harness.emit('context_with_system', {
-      type: 'context_with_system',
-      messages: [...harness.messages],
-    });
-    const rawStep1: AssistantMessage = {
-      role: 'assistant',
-      content: [
-        {
-          type: 'text',
-          text: '<folding range="0-0">service.ts exports PORT = 8080.</folding><motivation>Answer with exact port.</motivation><answer>8080</answer>',
-        },
-      ],
-      api: MODEL.api,
-      provider: MODEL.provider,
-      model: MODEL.id,
-      usage: emptyUsage(),
-      stopReason: 'stop',
-      timestamp: Date.now(),
-    };
-    const end1 = (await harness.emit('message_end', {
-      type: 'message_end',
-      message: rawStep1,
-    })) as { message: AssistantMessage } | undefined;
-    expect(end1?.message.stopReason).toBe('stop');
-    expect(harness.widgets.has('raf-live')).toBe(true);
-
-    expect(harness.entries.some((e) => e.customType === ENTRY_STATE)).toBe(true);
-    expect(harness.entries.some((e) => e.customType === ENTRY_RUN)).toBe(true);
-
-    // Navigate `/tree` (`session_tree`) and verify state restores cleanly without errors.
-    await harness.emit('session_tree', { type: 'session_tree' });
-    expect(harness.getWidgetLines('raf-live')?.[0]).toContain('◢◤ RAF');
-  });
-
-  it('loads raf.ts via pi jiti loader and converts XML branch tasks into a native toolUse step', async () => {
-    const testDir = dirname(fileURLToPath(import.meta.url));
-    const jitiLoaderUrl = pathToFileURL(
-      resolve(testDir, '../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/jiti-loader.js'),
-    ).href;
-    const jitiMod = (await import(jitiLoaderUrl)) as {
-      createJiti: (baseUrl: string, opts: { moduleCache: boolean }) => {
-        import: (id: string, opts?: { default?: boolean }) => Promise<unknown>;
-      };
-    };
-    const jiti = jitiMod.createJiti(jitiLoaderUrl, { moduleCache: false });
-    const entryPath = resolve(testDir, '../raf.ts');
-    const loadedFactory = (await jiti.import(entryPath, { default: true })) as typeof rafExtension;
-    expect(typeof loadedFactory).toBe('function');
-
-    const cwd = createTempDir();
-    writeFileSync(join(cwd, 'README.md'), '# Project\n', 'utf8');
-    const configPath = join(cwd, 'raf.json');
-    writeFileSync(configPath, JSON.stringify({ enabledByDefault: true, deepStudy: true }), 'utf8');
-    const harness = createHarness(cwd, configPath, loadedFactory);
-
-    await harness.emit('session_start', { type: 'session_start' });
-    const userMsg: AgentMessage = {
-      role: 'user',
-      content: [{ type: 'text', text: 'deeply dive this project!' }],
-      timestamp: Date.now(),
-    };
-    harness.messages.push(userMsg);
-    await harness.emit('before_agent_start', {
-      type: 'before_agent_start',
-      messageType: 'user',
-      prompt: 'deeply dive this project!',
-    });
-    await harness.emit('context_with_system', {
-      type: 'context_with_system',
-      messages: [...harness.messages],
-    });
-
-    const assistantXml: AssistantMessage = {
-      role: 'assistant',
-      content: [
-        { type: 'thinking', thinking: 'Dispatch parallel scoped specialists.' },
-        {
-          type: 'text',
-          text: [
-            '<motivation>Dispatch parallel scoped specialists now.</motivation>',
-            '<tool_call name="branch">',
-            '<task scope="docs">Deeply study docs.</task>',
-            '<task scope="packages/engine">Deeply study packages/engine.</task>',
-            '</tool_call>',
-          ].join('\n'),
-        },
-      ],
-      api: MODEL.api,
-      provider: MODEL.provider,
-      model: MODEL.id,
-      usage: emptyUsage(),
-      stopReason: 'stop',
-      timestamp: Date.now(),
-    };
-
-    const end = (await harness.emit('message_end', {
-      type: 'message_end',
-      message: assistantXml,
-    })) as { message: AssistantMessage } | undefined;
-    expect(end?.message.stopReason).toBe('toolUse');
-    const toolBlock = end?.message.content.find((b) => b.type === 'toolCall');
-    expect(toolBlock).toMatchObject({
-      type: 'toolCall',
-      name: 'branch',
-      arguments: {
-        tasks: [
-          { scope: 'docs', task: 'Deeply study docs.' },
-          { scope: 'packages/engine', task: 'Deeply study packages/engine.' },
-        ],
-      },
-    });
-    expect(
-      harness.tools.get('branch')?.prepareArguments?.({
-        tasks: [
-          { scope: 'docs', task: 'Deeply study docs.' },
-          { scope: 'packages/engine', task: 'Deeply study packages/engine.' },
-        ],
-      }),
-    ).toEqual({
-      tasks: [
-        { scope: 'docs', task: 'Deeply study docs.' },
-        { scope: 'packages/engine', task: 'Deeply study packages/engine.' },
-      ],
-    });
-  });
-
-  it('records error details on raf-run when a turn terminates with an error', async () => {
-    const cwd = createTempDir();
-    const configPath = join(cwd, 'raf.json');
-    const harness = createHarness(cwd, configPath);
-
-    await harness.emit('session_start', { type: 'session_start' });
-
-    const userMsg: AgentMessage = {
-      role: 'user',
-      content: [{ type: 'text', text: 'Explain architecture.' }],
-      timestamp: Date.now(),
-    };
-    harness.messages.push(userMsg);
-    await harness.emit('before_agent_start', {
-      type: 'before_agent_start',
-      messageType: 'user',
-      prompt: 'Explain architecture.',
-    });
-    await harness.emit('context_with_system', {
-      type: 'context_with_system',
-      messages: [...harness.messages],
-    });
-
-    // Invalid protocol output triggers a live format-repair call that fails in the mock registry.
-    const badAssistant: AssistantMessage = {
-      role: 'assistant',
-      content: [{ type: 'text', text: 'unstructured response with no tags' }],
-      api: MODEL.api,
-      provider: MODEL.provider,
-      model: MODEL.id,
-      usage: emptyUsage(),
-      stopReason: 'stop',
-      timestamp: Date.now(),
-    };
-
-    const end = (await harness.emit('message_end', {
-      type: 'message_end',
-      message: badAssistant,
-    })) as { message: AssistantMessage } | undefined;
-    expect(end?.message.stopReason).toBe('stop');
-    const textBlock = end?.message.content.find((b) => b.type === 'text');
-    expect(textBlock?.type === 'text' ? textBlock.text : '').toContain('Unexpected streamSimple call');
-
-    const runEntry = harness.entries.find((e) => e.customType === ENTRY_RUN);
-    expect(runEntry?.data).toMatchObject({
-      status: 'error',
-      error: 'Unexpected streamSimple call',
-    });
-  });
-
-  it('handles session_before_compact, forwards images & systemPromptOptions, reads updated files, and decorates idle CacheWarmer payloads', async () => {
-    const cwd = createTempDir();
-    writeFileSync(join(cwd, 'notes.txt'), 'INITIAL_LINE = 1\n', 'utf8');
-    const configPath = join(cwd, 'raf.json');
-    const harness = createHarness(cwd, configPath);
-
-    await harness.emit('session_start', { type: 'session_start' });
-
-    // Switch ctx model to Anthropic-messages with image support to test CacheWarmer + image blocks
-    const anthropicModel = {
-      id: 'claude-sonnet-4',
-      name: 'Claude Sonnet 4',
-      provider: 'anthropic',
-      api: 'anthropic-messages',
-      reasoning: false,
-      input: ['text', 'image'],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 200_000,
-      maxTokens: 16_000,
-    } as unknown as ChatModel;
-    (harness.ctx as unknown as { model: ChatModel }).model = anthropicModel;
-
-    const userMsg: AgentMessage = {
-      role: 'user',
-      content: [{ type: 'text', text: 'Inspect screenshot and notes.txt' }],
-      timestamp: Date.now(),
-    };
-    harness.messages.push(userMsg);
-    await harness.emit('before_agent_start', {
-      type: 'before_agent_start',
-      messageType: 'user',
-      prompt: 'Inspect screenshot and notes.txt',
-      images: [{ type: 'image', data: 'QUJD', mimeType: 'image/png' }],
-      systemPromptOptions: {
-        sections: { project_context: '# AGENTS.md\nAlways use pnpm.' },
-      },
-    });
-
-    const ctxRes = (await harness.emit('context_with_system', {
-      type: 'context_with_system',
-      messages: [...harness.messages],
-    })) as { messages: Array<{ role: string; content: unknown }> } | undefined;
-    expect(ctxRes?.messages[0]?.content).toContain('Always use pnpm.');
-    expect(Array.isArray(ctxRes?.messages[1]?.content)).toBe(true);
-    expect(JSON.stringify(ctxRes?.messages[1]?.content)).toContain('"type":"image"');
-
-    // Check the file again after a change.
-    writeFileSync(join(cwd, 'notes.txt'), 'UPDATED_LINE = 2\n', 'utf8');
-    const toolCtx = { ...harness.ctx, tools: [], executeTool: vi.fn() } as unknown as ExtensionToolContext;
-    const grepAfter = await harness.tools.get('raf_grep')?.execute(
-      'tc_grep_sync',
-      { pattern: 'UPDATED_LINE', documents: ['notes.txt'] } as never,
-      undefined,
-      undefined,
-      toolCtx,
-    );
-    const grepText = grepAfter?.content[0]?.type === 'text' ? grepAfter.content[0].text : '';
-    expect(grepText).toContain('UPDATED_LINE = 2');
-
-    // Finish turn with an answer so rootState is populated
-    const finalMsg: AssistantMessage = {
-      role: 'assistant',
-      content: [{ type: 'text', text: '<motivation>done</motivation><answer>OK</answer>' }],
-      api: anthropicModel.api,
-      provider: anthropicModel.provider,
-      model: anthropicModel.id,
-      usage: emptyUsage(),
-      stopReason: 'stop',
-      timestamp: Date.now(),
-    };
-    await harness.emit('message_end', { type: 'message_end', message: finalMsg });
-
-    // Idle CacheWarmer before_provider_request still decorates payload via session.decorateCachedPayload
-    const userTextBlocks = (ctxRes?.messages[1]?.content as Array<{ type: string; text?: string }>)
-      .filter((b) => b.type === 'text')
-      .map((b) => ({ type: 'text', text: b.text ?? '' }));
-    const warmPayload = {
-      system: [{ type: 'text', text: 'SYS' }],
-      tools: [],
-      messages: [{ role: 'user', content: userTextBlocks }],
-    };
-    const decorated = (await harness.emit('before_provider_request', {
-      type: 'before_provider_request',
-      payload: warmPayload,
-    })) as typeof warmPayload | undefined;
-    expect(decorated?.messages[0]?.content[0]).toHaveProperty('cache_control');
-
-    // session_before_compact returns RAF-native compaction summary without canceling
-    const compactRes = (await harness.emit('session_before_compact', {
-      type: 'session_before_compact',
-      reason: 'threshold',
-      preparation: { firstKeptEntryId: 'e5', tokensBefore: 185_000 },
-    })) as { compaction?: { summary: string; firstKeptEntryId: string; tokensBefore: number } } | undefined;
-    expect(compactRes?.compaction?.firstKeptEntryId).toBe('e5');
-    expect(compactRes?.compaction?.tokensBefore).toBe(185_000);
-    expect(compactRes?.compaction?.summary).toContain('Folded History');
+    expect(await h.emit('message_end', { message })).toBeUndefined();
+    const run = h.entries.find(entry => entry.customType === ENTRY_RUN);
+    expect(run?.data).toMatchObject(stopReason === 'error' ? { status: 'error', error: 'provider failure' } : { status: 'done', answer: 'plain answer' });
   });
 });

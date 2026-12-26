@@ -1,13 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { ResearchBoard } from '@raf/engine/source';
 import {
-  asPersistedState,
   buildCompactionSummary,
   contentText,
-  ENTRY_STATE,
-  extractHostInstructions,
   messageText,
-  renderTranscript,
   seedPriorTurns,
   SessionState,
 } from '../src/state.js';
@@ -27,23 +22,12 @@ function assistant(text: string) {
     timestamp: 2,
   };
 }
-function toolResult(text: string) {
-  return { role: 'toolResult' as const, toolCallId: 'c', toolName: 'bash', content: [{ type: 'text' as const, text }], isError: false, timestamp: 3 };
-}
-
 describe('state', () => {
   it('reads text from content blocks and message objects', () => {
     expect(contentText('plain')).toBe('plain');
     expect(contentText([{ type: 'text', text: 'a' }, { type: 'image', data: '', mimeType: 'image/png' }])).toBe('a\n[image]');
     expect(messageText(user('hi'))).toBe('hi');
     expect(messageText(null)).toBe('');
-  });
-
-  it('renders a transcript with role labels', () => {
-    const text = renderTranscript([user('q'), assistant('a'), toolResult('out')]);
-    expect(text).toContain('## User\nq');
-    expect(text).toContain('## Assistant\na');
-    expect(text).toContain('## Tool result\nout');
   });
 
   it('seeds prior turns into a root fold state', () => {
@@ -58,100 +42,31 @@ describe('state', () => {
   it('round-trips persisted state through snapshot and restore', () => {
     const first = new SessionState();
     first.rootState = { blocks: [{ from: 0, to: 0, summary: 's0' }] };
-    first.initialQuestion = 'q';
-    first.board.record({ agent: 'root', kind: 'tool', scope: 'doc', key: 'k', summary: 'found' });
-    first.docs.set('branch_report_x', { title: 'report', text: 'body', persist: true });
-    first.docs.set('packages/a', { title: 'a', text: 'code', persist: false });
-    first.initialManifest = 'frozen manifest for KV cache';
-    first.initialDocIds = new Set(['packages/a']);
-    first.initialDocRevs = { 'packages/a': 1 };
-    first.initialBoardSnapshot = '- [#1] found';
-    first.initialBoardRev = 1;
-    first.sources.add('/ws');
-    first.docSeq = 7;
-    const saved = first.snapshot('done');
-    expect(saved.initialManifest).toBe('frozen manifest for KV cache');
-    expect(saved.initialDocIds).toEqual(['packages/a']);
-    expect(saved.initialDocRevs).toEqual({ 'packages/a': 1 });
-    expect(saved.sources).toEqual(['/ws']);
-    expect(saved.docSeq).toBe(7);
-
-    const second = new SessionState();
-    second.restore(asPersistedState(saved));
-    expect(second.rootState?.blocks[0]?.summary).toBe('s0');
-    expect(second.initialQuestion).toBe('q');
-    expect(second.board.entries()).toHaveLength(1);
-    expect(second.docs.has('branch_report_x')).toBe(true);
-    expect(second.docs.has('packages/a')).toBe(false);
-    expect(second.workspaceIngested).toBe(false);
-    expect(second.initialManifest).toBe('frozen manifest for KV cache');
-    expect(second.initialDocIds).toEqual(new Set(['packages/a']));
-    expect(second.initialDocRevs).toEqual({ 'packages/a': 1 });
-    expect(second.sources.has('/ws')).toBe(true);
-    expect(second.docSeq).toBe(7);
-    const withoutReports = new SessionState();
-    withoutReports.restore(asPersistedState({ version: 1, status: 'aborted' }));
-    expect(withoutReports.rootState).toBeUndefined();
-    expect(withoutReports.board.entries()).toHaveLength(0);
+    first.tasks = [{ id: 'a1', parent: 'root', label: 'First task', status: 'done', type: 'subagent', text: 'ok', memory: first.rootState }];
+    const restored = new SessionState();
+    restored.restore(JSON.parse(JSON.stringify(first.snapshot('done'))));
+    expect(restored.tasks).toEqual(first.tasks);
+    expect(buildCompactionSummary(restored)).toBe('s0\na1 subagent done: First task');
   });
 
-  it('keeps branch reports ahead of other docs under the size cap', () => {
-    const state = new SessionState();
-    state.docs.set('zzz_tool_read', { title: 'big', text: 'x'.repeat(600_000), persist: true });
-    state.docs.set('branch_report_1', { title: 'report', text: 'r'.repeat(600_000), persist: true });
-    const saved = state.snapshot('done');
-    const ids = Object.keys(saved.docs ?? {});
-    expect(ids[0]).toBe('branch_report_1');
-    expect(ids).toHaveLength(1);
+  it('keeps recent tool outcomes in compaction but excludes tasks of other parents', () => {
+    const session = new SessionState();
+    session.restore({ version: 2, rootState: {
+      blocks: [{ from: 0, to: 0, summary: 'x'.repeat(13000) }],
+      receipts: [{ step: 0, label: 'edit file', status: 'ok' }],
+    }, tasks: [{ id: 'a2', parent: 'a1', label: 'private task', status: 'done', type: 'llm', text: 'ok' }] });
+    const summary = buildCompactionSummary(session);
+    expect(summary).toHaveLength(12000);
+    expect(summary).toContain('ok: edit file');
+    expect(summary).not.toContain('private task');
   });
 
-  it('restores a research board snapshot', () => {
-    const board = new ResearchBoard();
-    board.record({ agent: 'root', kind: 'tally', scope: 'all', key: 'p', summary: 'n=3' });
-    const state = new SessionState();
-    state.restore(asPersistedState({ version: 1, status: 'done', board: board.snapshot() }));
-    expect(state.board.entries()[0]?.summary).toBe('n=3');
-  });
-
-  it('rejects unknown entry data', () => {
-    expect(asPersistedState(undefined)).toBeUndefined();
-    for (const bad of [{ sources: {} }, { rootState: null }, { rootState: { blocks: [null] } }, { docs: { doc: null } }, { pending: {} }]) {
-      expect(asPersistedState({ version: 1, status: 'aborted', ...bad })).toBeUndefined();
-    }
-    expect(asPersistedState({ version: 2, status: 'done' })).toBeUndefined();
-    expect(asPersistedState({ version: 1, status: 'nonsense' })).toBeUndefined();
-  });
-
-  it('exports stable entry type names', () => {
-    expect(ENTRY_STATE).toBe('raf-state');
-  });
-
-  it('builds compaction summary and extracts host instructions cleanly', () => {
-    const state = new SessionState();
-    state.board.record({ agent: 'root', kind: 'tally', scope: 'all', key: 'k', summary: 'COUNT=5' });
-    state.rootState = {
-      blocks: [{ from: 0, to: 1, summary: 'Verified COUNT=5' }],
-      latest: { step: 2, motivation: 'check', action: { name: 'read', arguments: { document: 'a.ts' } }, observation: 'line 1' },
-    };
-    const summary = buildCompactionSummary(state);
-    expect(summary).toContain('COUNT=5');
-    expect(summary).toContain('[Steps 0-1] Verified COUNT=5');
-    expect(summary).toContain('Step 2: read');
-
-    const instr = extractHostInstructions([
-      {
-        role: 'system',
-        content: 'base',
-        timestamp: 1,
-        sections: {
-          project_context: '# AGENTS\nUse pnpm only.',
-          skills: '<available_skills>- skill-a</available_skills>',
-          addendum: 'Extra note',
-        },
-      },
-    ]);
-    expect(instr).toContain('# AGENTS\nUse pnpm only.');
-    expect(instr).toContain('<available_skills>- skill-a</available_skills>');
-    expect(instr).toContain('Extra note');
+  it('ignores broken snapshots', () => {
+    const session = new SessionState();
+    session.restore({ version: 2, rootState: { blocks: [{ from: 1, to: 1, summary: 'gap' }] }, tasks: [null, {}] });
+    expect(session.rootState).toBeUndefined();
+    expect(session.tasks).toEqual([]);
+    session.restore({ version: 2, rootState: { blocks: [], receipts: [null] } });
+    expect(session.rootState).toBeUndefined();
   });
 });

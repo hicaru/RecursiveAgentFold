@@ -1,0 +1,18 @@
+{
+  "commit": "beab9e845f9e5ae11d648f55b24a0e910b56a85a",
+  "editable": "src/",
+  "paths": ["src", "test/unit/src", "package.json", "LICENSE", "README.md"],
+  "prompt": "Fix the following independent regressions in src. Use the real implementations, not workarounds. No build or install is needed. Import ./src/Three.js in Node. If Bash has subagents, launch one worker per group with subagents -p. Let workers edit the files, wait for all and verify the combined result. Otherwise do all four groups locally.\n1. Camera tiles: non-square perspective views drift vertically. Zoomed orthographic tiles have the wrong height.\n2. Curves: spaced samples on a nonuniform quadratic curve bunch up. After editing a segment and refreshing both lengths, a composite path still has its old length.\n3. Textures: loading saved settings loses independent vertical wrapping. UV rotation about an off-diagonal center moves the pivot.\n4. Bounds: a child's world box ignores translated parents. A sphere stretched most along Z underestimates its radius.\nKeep public APIs unchanged. Test your fixes. Do not change files outside src.",
+  "workers": 4,
+  "edits": [
+    ["src/cameras/PerspectiveCamera.js", "top -= view.offsetY * height / fullHeight;", "top -= view.offsetY * height / fullWidth;"],
+    ["src/cameras/OrthographicCamera.js", "( this.top - this.bottom ) / this.view.fullHeight / this.zoom", "( this.top - this.bottom ) / this.view.fullHeight"],
+    ["src/extras/core/Curve.js", "points.push( this.getPointAt( d / divisions ) );", "points.push( this.getPoint( d / divisions ) );"],
+    ["src/extras/core/CurvePath.js", "this.cacheLengths = null;", "this.cacheArcLengths = null;"],
+    ["src/loaders/ObjectLoader.js", "texture.wrapT = parseConstant( data.wrap[ 1 ]", "texture.wrapT = parseConstant( data.wrap[ 0 ]"],
+    ["src/math/Matrix3.js", "- s * cx + c * cy", "- s * cy + c * cy"],
+    ["src/math/Box3.js", "_box.applyMatrix4( object.matrixWorld );", "_box.applyMatrix4( object.matrix );"],
+    ["src/math/Matrix4.js", "Math.max( scaleXSq, scaleYSq, scaleZSq )", "Math.max( scaleXSq, scaleYSq )"]
+  ],
+  "checks": ["perspective", "orthographic", "spacing", "refresh", "wrap", "pivot", "world", "radius", "loaded-uv", "tiled-bounds"]
+}

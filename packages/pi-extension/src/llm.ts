@@ -57,27 +57,6 @@ export function toEngineUsage(usage: Usage): LLMUsage {
   };
 }
 
-/** Add usage b to usage a. Returns a new object. */
-export function addUsage(a: Usage, b: Usage): Usage {
-  return {
-    input: a.input + b.input,
-    output: a.output + b.output,
-    cacheRead: a.cacheRead + b.cacheRead,
-    cacheWrite: a.cacheWrite + b.cacheWrite,
-    ...(a.reasoning !== undefined || b.reasoning !== undefined
-      ? { reasoning: (a.reasoning ?? 0) + (b.reasoning ?? 0) }
-      : {}),
-    totalTokens: a.totalTokens + b.totalTokens,
-    cost: {
-      input: a.cost.input + b.cost.input,
-      output: a.cost.output + b.cost.output,
-      cacheRead: a.cost.cacheRead + b.cost.cacheRead,
-      cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
-      total: a.cost.total + b.cost.total,
-    },
-  };
-}
-
 /** Convert a native assistant message to an engine response. */
 export function toEngineResponse(message: AssistantMessage): LLMResponse {
   const text: string[] = [];
@@ -86,8 +65,6 @@ export function toEngineResponse(message: AssistantMessage): LLMResponse {
     if (block.type === 'text') text.push(block.text);
     else if (block.type === 'thinking') {
       if (block.redacted !== true) reasoning.push(block.thinking);
-    } else {
-      text.push(`<tool_call>${JSON.stringify({ name: block.name, arguments: block.arguments })}</tool_call>`);
     }
   }
   const joinedReasoning = reasoning.join('');
@@ -322,9 +299,6 @@ export interface ModelClientOptions {
   readonly rateLimitGate?: RateLimitCoordinator;
   /** Receives the native usage (with cost) of every completed call. */
   readonly onUsage?: (usage: Usage, request: LLMRequest) => void;
-  /** Called when a logical call starts and ends (retries included). */
-  readonly onStart?: () => void;
-  readonly onEnd?: () => void;
 }
 
 const MAX_TRANSIENT_RETRIES = 4;
@@ -375,20 +349,15 @@ export class ModelClient implements LLMClient {
     };
   }
 
-  get model(): ChatModel {
-    return this.opts.model;
-  }
-
   async complete(req: LLMRequest): Promise<LLMResponse> {
-    this.opts.onStart?.();
-    try {
-      return await this.completeWithRetry(req);
-    } finally {
-      this.opts.onEnd?.();
-    }
+    return toEngineResponse(await this.completeWithRetry(req));
   }
 
-  private async completeWithRetry(req: LLMRequest): Promise<LLMResponse> {
+  async native(messages: Message[], signal: AbortSignal): Promise<AssistantMessage> {
+    return this.completeWithRetry({ messages: [], signal, purpose: 'subagent' }, messages);
+  }
+
+  private async completeWithRetry(req: LLMRequest, native?: Message[]): Promise<AssistantMessage> {
     const gate = this.gate;
     const priority = req.priority ?? 1;
     let transient = 0;
@@ -400,7 +369,7 @@ export class ModelClient implements LLMClient {
       let retryAfterMs: number | undefined;
       let solo = true;
       try {
-        const res = await this.once(req);
+        const res = await this.once(req, native);
         message = res.message;
         retryAfterMs = res.retryAfterMs;
         solo = lease.isSolo();
@@ -410,7 +379,7 @@ export class ModelClient implements LLMClient {
       if (message.stopReason !== 'error' && message.stopReason !== 'aborted') {
         gate.noteSuccess();
         this.opts.onUsage?.(message.usage, req);
-        return toEngineResponse(message);
+        return message;
       }
       const reason = message.errorMessage ?? `request ${message.stopReason}`;
       if (message.stopReason === 'aborted' || req.signal?.aborted === true) {
@@ -437,7 +406,7 @@ export class ModelClient implements LLMClient {
     }
   }
 
-  private async once(req: LLMRequest): Promise<{ message: AssistantMessage; retryAfterMs?: number }> {
+  private async once(req: LLMRequest, native?: Message[]): Promise<{ message: AssistantMessage; retryAfterMs?: number }> {
     const { registry, model, reasoning, sessionId, disableContinuation } = this.opts;
     const scopedSession =
       sessionId === undefined
@@ -451,7 +420,7 @@ export class ModelClient implements LLMClient {
     const message = await registry
       .streamSimple(
         model,
-        { messages: toPiMessages(req.messages, model) },
+        { messages: native ?? toPiMessages(req.messages, model) },
         {
           maxTokens: Math.min(req.maxTokens ?? this.profile.maxOutputTokens, this.profile.maxOutputTokens),
           ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
@@ -468,36 +437,5 @@ export class ModelClient implements LLMClient {
       )
       .result();
     return { message, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
-  }
-}
-
-/**
- * Root client for native steps.
- */
-export class PrefetchedRootClient implements LLMClient {
-  readonly profile: ModelProfile;
-  private readonly live: ModelClient;
-  private prefetched?: { readonly messages: readonly ChatMessage[]; readonly response: LLMResponse };
-
-  constructor(live: ModelClient) {
-    this.live = live;
-    this.profile = live.profile;
-  }
-
-  /** Queue the native response for the request built from `messages`. */
-  prefetch(messages: readonly ChatMessage[], response: LLMResponse): void {
-    this.prefetched = { messages, response };
-  }
-
-  /** Drop a queued response that no call consumed. */
-  clear(): void {
-    this.prefetched = undefined;
-  }
-
-  complete(req: LLMRequest): Promise<LLMResponse> {
-    const queued = this.prefetched;
-    this.prefetched = undefined;
-    if (queued !== undefined && queued.messages === req.messages) return Promise.resolve(queued.response);
-    return this.live.complete(req);
   }
 }

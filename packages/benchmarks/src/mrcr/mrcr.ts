@@ -1,3 +1,4 @@
+import { scoreItems } from '../util/score-items.js';
 import type { BenchTask } from '../runner.js';
 import { pick, rng } from '../util/rng.js';
 
@@ -186,13 +187,7 @@ export function buildMrcrTasks(o: MrcrOptions): BenchTask[] {
         gold: gold.join(' || '),
       },
       score: (out: string) => {
-        const got = [...new Set(parseBullets(out))];
-        const goldSet = new Set(gold);
-        let hits = 0;
-        for (const g of got) if (goldSet.has(g)) hits++;
-        const precision = got.length > 0 ? hits / got.length : 0;
-        const recall = goldSet.size > 0 ? hits / goldSet.size : 0;
-        const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+        const { hits, precision, recall, f1 } = scoreItems(gold, parseBullets(out));
         return {
           score: f1,
           extra: { precision: Number(precision.toFixed(3)), recall: Number(recall.toFixed(3)), hits },

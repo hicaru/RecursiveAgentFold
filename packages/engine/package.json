@@ -1,6 +1,6 @@
 {
   "name": "@raf/engine",
-  "version": "0.1.7",
+  "version": "0.1.15",
   "description": "Recursive AgentFold engine: proactive context folding, llm_query chunk scanner, recursive branches, cache-preserving prompt layout.",
   "type": "module",
   "main": "./dist/index.js",
@@ -16,7 +16,7 @@
       "default": "./src/index.ts"
     }
   },
-  "files": ["dist", "src"],
+  "files": ["dist", "src", "bin"],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
